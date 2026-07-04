@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { verifyDeposit, RpcFetch } from './deposits';
+import { verifyDeposit, verifyDepositWithRetry, RpcFetch } from './deposits';
 import { FISH_MINT, PRIZE_POOL_WALLET, TICKET_PRICE_FISH, FISH_DECIMALS } from '../../shared/constants';
 
 const NOW = 1_750_000_000_000;
@@ -7,10 +7,15 @@ const BUYER = 'BuyerWa11et1111111111111111111111111111111';
 const TICKET_RAW = BigInt(TICKET_PRICE_FISH) * BigInt(10 ** FISH_DECIMALS);
 
 let sigCounter = 0;
+// base58-safe alphabet (no 0/O/I/l)
+const SAFE = '123456789abcdefghijkmnpqrstuvwxyz';
 function freshSig() {
-  // valid-looking base58 (no 0/O/I/l), unique per test
-  const id = String(sigCounter++).replace(/0/g, '9').padStart(4, '1');
-  return ('5'.repeat(20) + id + 'a'.repeat(40)).slice(0, 64);
+  // Fixed-width positional encoding of the counter → collision-free, unlike a
+  // padded decimal string. Pads to a valid 64-char base58 signature.
+  let n = ++sigCounter;
+  let id = '';
+  for (let i = 0; i < 6; i++) { id = SAFE[n % SAFE.length] + id; n = Math.floor(n / SAFE.length); }
+  return (id + 'z'.repeat(58)).slice(0, 64);
 }
 
 /** Builds a fake getTransaction RPC response for a MYTH transfer. */
@@ -97,5 +102,45 @@ describe('on-chain ticket verification', () => {
     const r = await verifyDeposit('not-a-signature!!', rpc, NOW);
     expect(r.ok).toBe(false);
     expect(called).toBe(false);
+  });
+
+  it('flags a not-yet-indexed transaction as retryable', async () => {
+    const r = await verifyDeposit(freshSig(), fakeTx({ missing: true }), NOW);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.retryable).toBe(true);
+  });
+});
+
+describe('verifyDepositWithRetry', () => {
+  const noNap = async () => {};
+
+  it('retries past transient RPC lag and then succeeds', async () => {
+    const sig = freshSig();
+    const ok = fakeTx({});
+    let calls = 0;
+    // First two checks: tx not indexed yet (retryable); third: confirmed.
+    const rpc: RpcFetch = (url, init) => {
+      calls++;
+      return (calls < 3 ? fakeTx({ missing: true }) : ok)(url, init);
+    };
+    const r = await verifyDepositWithRetry(sig, rpc, { sleep: noNap, now: NOW });
+    expect(r).toEqual({ ok: true, wallet: BUYER, tickets: 1 });
+    expect(calls).toBe(3);
+  });
+
+  it('does not retry a terminal failure (underpayment)', async () => {
+    let calls = 0;
+    const rpc: RpcFetch = (url, init) => { calls++; return fakeTx({ amountRaw: TICKET_RAW - 1n })(url, init); };
+    const r = await verifyDepositWithRetry(freshSig(), rpc, { sleep: noNap, now: NOW });
+    expect(r.ok).toBe(false);
+    expect(calls).toBe(1);
+  });
+
+  it('gives up after the attempt budget on persistent lag', async () => {
+    let calls = 0;
+    const rpc: RpcFetch = (url, init) => { calls++; return fakeTx({ missing: true })(url, init); };
+    const r = await verifyDepositWithRetry(freshSig(), rpc, { sleep: noNap, now: NOW, attempts: 4 });
+    expect(r.ok).toBe(false);
+    expect(calls).toBe(4);
   });
 });

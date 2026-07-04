@@ -16,14 +16,26 @@ import {
 } from '../../shared/constants';
 
 const RPC_URL = process.env.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com';
-const MAX_AGE_MS = 60 * 60 * 1000; // accept txs up to 1h old
+// How old a tx may be and still be redeemed. Bounds the replay window after an
+// in-memory restart; can be widened via env when re-crediting after a deploy
+// (with durable persistence on, replay is blocked by the recorded-sig table
+// regardless, so a short window is safe). Default 1h.
+const MAX_AGE_MS = Number(process.env.DEPOSIT_MAX_AGE_MS) || 60 * 60 * 1000;
 const TICKET_RAW = BigInt(TICKET_PRICE_FISH) * BigInt(10 ** FISH_DECIMALS);
 
 const usedSignatures = new Set<string>();
 
+/** Re-seed already-redeemed signatures at boot (from durable storage) so a
+ *  restart can't let the same purchase be credited twice within its window. */
+export function seedUsedSignatures(signatures: Iterable<string>): void {
+  for (const s of signatures) usedSignatures.add(s);
+}
+
 export type DepositResult =
   | { ok: true; wallet: string; tickets: number }
-  | { ok: false; reason: string };
+  // `retryable` marks transient failures (tx/meta not propagated through the
+  // RPC yet) that are worth re-checking; terminal failures omit it.
+  | { ok: false; reason: string; retryable?: boolean };
 
 interface TokenBalance {
   accountIndex: number;
@@ -67,7 +79,7 @@ export async function verifyDeposit(
     return { ok: false, reason: 'Could not reach Solana RPC — try again in a moment' };
   }
 
-  if (!tx) return { ok: false, reason: 'Transaction not found (yet) — wait for confirmation and retry' };
+  if (!tx) return { ok: false, reason: 'Transaction not found (yet) — wait for confirmation and retry', retryable: true };
   if (tx.meta?.err) return { ok: false, reason: 'Transaction failed on-chain' };
   if (typeof tx.blockTime === 'number' && now - tx.blockTime * 1000 > MAX_AGE_MS) {
     return { ok: false, reason: 'Transaction too old — tickets must be redeemed within an hour' };
@@ -93,6 +105,16 @@ export async function verifyDeposit(
   }
 
   if (received < TICKET_RAW) {
+    // No $FISH balance entries at all almost always means the public RPC
+    // returned the tx before its token-balance metadata propagated — a timing
+    // lag, not a bad payment. Mark it retryable so the caller re-checks.
+    if (indices.size === 0) {
+      return {
+        ok: false,
+        retryable: true,
+        reason: 'Payment not visible on-chain yet — still confirming, retry in a moment',
+      };
+    }
     return { ok: false, reason: `No ticket payment found — send at least ${TICKET_PRICE_FISH} $FISH to the prize pool` };
   }
   if (!sender) {
@@ -108,4 +130,30 @@ export async function verifyDeposit(
   }
 
   return { ok: true, wallet: sender, tickets: Number(received / TICKET_RAW) };
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/**
+ * verifyDeposit with bounded retries for transient RPC lag. A freshly-confirmed
+ * transfer often isn't fully indexed by the public RPC for a few seconds (the
+ * tx, or its token-balance metadata, lags), which would otherwise reject a
+ * valid ticket purchase. Terminal failures (bad signature, wrong destination,
+ * underpayment, too old, already redeemed) return immediately.
+ */
+export async function verifyDepositWithRetry(
+  signature: string,
+  rpcFetch: RpcFetch = fetch,
+  opts: { attempts?: number; delayMs?: number; sleep?: (ms: number) => Promise<void>; now?: number } = {},
+): Promise<DepositResult> {
+  const attempts = opts.attempts ?? 6;
+  const delayMs = opts.delayMs ?? 2500;
+  const nap = opts.sleep ?? sleep;
+  let last: DepositResult = { ok: false, reason: 'Verification did not run' };
+  for (let i = 0; i < attempts; i++) {
+    last = await verifyDeposit(signature, rpcFetch, opts.now);
+    if (last.ok || !last.retryable) return last;
+    if (i < attempts - 1) await nap(delayMs);
+  }
+  return last;
 }

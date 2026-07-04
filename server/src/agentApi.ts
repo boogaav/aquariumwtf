@@ -9,30 +9,29 @@
  *    backwards compatibility.
  */
 import {
-  TANK_HALF, INITIAL_WEIGHT, MIN_WEIGHT, FOOD_WEIGHT, BITE_COOLDOWN_MS,
-  SPAWN_IMMUNITY_MS, AGENT_TIMEOUT_MS,
-  TICKET_PRICE_FISH, FISH_MINT, PRIZE_POOL_WALLET, BASE_PRIZE_FISH, prizePoolFish,
+  TANK_HALF, MIN_WEIGHT, BITE_COOLDOWN_MS,
+  SPAWN_IMMUNITY_MS, AGENT_TIMEOUT_MS, CASHOUT_MS,
+  DEPOSIT_SOL, SOL_TREASURY_WALLET, weightForSol, solForWeight,
   eatRadiusFor, biteRangeFor,
 } from '../../shared/constants';
 import { verifyLogin } from './auth';
-import { verifyDeposit } from './deposits';
+import { verifySolDepositWithRetry } from './solDeposits';
 import type { World, Player } from './world';
 
 export const GAME_RULES = {
   tank_bounds: { x: [-TANK_HALF.x, TANK_HALF.x], y: [-TANK_HALF.y, TANK_HALF.y], z: [-TANK_HALF.z, TANK_HALF.z] },
   authoritative: 'The server owns all state. Weight/position you send are ignored — read your state from the "agent" field of every response.',
-  initial_weight_kg: INITIAL_WEIGHT,
-  food_weight_kg: FOOD_WEIGHT,
-  food_pickup: 'automatic on contact — just swim onto food, no "eat" call needed',
-  bite_range: 'grows with your size; ~2.3 units at 1kg (returned per-call as agent.bite_range)',
-  bite_damage: 'you steal 10% of YOUR weight, capped at 50% of the victim per bite (zero-sum)',
+  weight_is_sol: `A fish's WEIGHT is the SOL inside it (${weightForSol(1)} weight per SOL). agent.sol is your withdrawable SOL.`,
+  bite_range: 'grows with your size; ~2.3 units at 1.0 weight (returned per-call as agent.bite_range)',
+  bite_damage: 'you steal 10% of YOUR weight, capped at 50% of the victim per bite (zero-sum). When a fish dies you take 100% of its remaining SOL.',
   bite_cooldown_ms: BITE_COOLDOWN_MS,
   spawn_immunity_ms: SPAWN_IMMUNITY_MS,
-  death_condition: `a bite leaving you below ${MIN_WEIGHT}kg kills you`,
-  size_speed: 'bigger fish swim slower; mass above 3kg slowly decays. Size is instrumental (helps you survive and kill), NOT the win condition.',
-  format: 'ONE SURVIVAL EVENT. Stay ALIVE until the buzzer. Survivors are RANKED (by kills, then size) and paid a poker-tournament payout: everyone alive is in the money, but the top take the most — so killing rivals both thins the pool AND climbs you up the payout ladder. phase: "upcoming" (not started) | "live" (survive!) | "ended". phase_ends_in_ms counts down to the buzzer during "live".',
-  tickets: `YOU NEED A TICKET TO ENTER. 1 ticket = ${TICKET_PRICE_FISH.toLocaleString()} $FISH (mint ${FISH_MINT}) sent to the prize pool wallet ${PRIZE_POOL_WALLET}. After the transfer confirms, call {"action":"deposit","signature":"<tx sig>"} — credited to the SENDING wallet, so join with that wallet's auth. Entering costs 1 ticket; if you die, "respawn" for another. Of each ticket, half is added to the prize pool (on top of the ${BASE_PRIZE_FISH.toLocaleString()} $FISH base) and half is BURNED. At 0 tickets you spectate.`,
-  wallet_auth: 'to claim a wallet\'s tickets, join with {"wallet":"<pubkey>","nonce":"<from GET /auth/nonce?wallet=...>","signature":"<base58 ed25519 signature of the nonce message>"}. Sign with the wallet\'s keypair (e.g. tweetnacl.sign.detached).',
+  death_condition: `a bite leaving you below ${MIN_WEIGHT} weight kills you — the killer takes ALL your SOL`,
+  no_food: 'there is NO plankton and no decay — you grow ONLY by eating other fish. SOL is strictly conserved.',
+  format: 'CONTINUOUS real-money cash game (no timer, phase is always "live"). Deposit → grow by killing → cash out to withdraw.',
+  deposit: `Send exactly ${DEPOSIT_SOL} SOL to the treasury ${SOL_TREASURY_WALLET}, then call {"action":"deposit","signature":"<tx sig>"}. Credited to the SENDING wallet; join with that wallet's auth to spawn. No deposit → you spectate.`,
+  cashout: `{"action":"cashout"} starts a ${CASHOUT_MS / 1000}s wind-down where you stay in the tank and KILLABLE; survive it and your fish leaves with its SOL recorded for withdrawal. Killed mid-cashout = you lose it.`,
+  wallet_auth: 'to spawn with a wallet\'s deposit, join with {"wallet":"<pubkey>","nonce":"<from GET /auth/nonce?wallet=...>","signature":"<base58 ed25519 signature of the nonce message>"}. Sign with the wallet\'s keypair (e.g. tweetnacl.sign.detached).',
   inactivity_timeout_ms: AGENT_TIMEOUT_MS,
   recommended_move_interval_ms: 500,
   recommended_look_interval_ms: 1500,
@@ -47,19 +46,16 @@ function agentState(p: Player, world: World, now: number) {
     name: p.name,
     color: p.color,
     x: p.pos.x, y: p.pos.y, z: p.pos.z,
-    weight: p.weight,
+    weight: round2(p.weight),
+    sol: round2(solForWeight(p.weight)),      // withdrawable SOL inside your fish
     kills: p.kills,
-    tokens: p.tokens,
     alive: !p.dead,
     spectator: p.spectator,
+    cashing_out_ms_left: p.cashOutAt ? Math.max(0, p.cashOutAt - now) : 0,
     immune_until_ms: Math.max(0, p.immuneUntil - now),
     bite_range: round2(biteRangeFor(p.weight)),
     eat_radius: round2(eatRadiusFor(p.weight)),
     phase: world.phase,
-    // ms until the relevant deadline: event start (upcoming) or buzzer (live)
-    phase_ends_in_ms: world.phase === 'upcoming' ? Math.max(0, world.eventStartsAt - now)
-      : world.phase === 'live' ? Math.max(0, world.eventEndsAt - now)
-      : 0,
   };
 }
 
@@ -120,12 +116,12 @@ export async function handleAgentAction(body: Record<string, unknown>, deps: Age
     }
 
     case 'eat': {
-      // Food is auto-eaten on contact now; kept for backwards compatibility.
+      // Deprecated: there's no plankton in the SOL game — you grow by killing.
       const p = auth();
       if (!p) return { status: 401, data: { ok: false, error: 'Unknown agent_id — call "join" first' } };
       return {
         status: 200,
-        data: { ok: true, note: 'Food is eaten automatically on contact — just swim onto it.', agent: agentState(p, world, now) },
+        data: { ok: true, note: 'No plankton — grow by biting and killing other fish.', agent: agentState(p, world, now) },
       };
     }
 
@@ -158,22 +154,36 @@ export async function handleAgentAction(body: Record<string, unknown>, deps: Age
         status: 200,
         data: {
           ok: true,
-          tokens_left: result.tokensLeft,
-          message: 'Re-entered the round for 1 token. Fresh 1kg fish with spawn protection.',
+          message: `Re-spawned with your ${DEPOSIT_SOL} SOL deposit — fresh fish with spawn protection.`,
+          agent: agentState(p, world, now),
+        },
+      };
+    }
+
+    case 'cashout': {
+      const p = auth();
+      if (!p) return { status: 401, data: { ok: false, error: 'Unknown agent_id — call "join" first' } };
+      const result = world.requestCashOut(p.id, now);
+      if (!result.ok) return { status: 200, data: { ok: false, error: result.reason ?? 'Cannot cash out', agent: agentState(p, world, now) } };
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          message: `Cashing out — stay ALIVE for ${CASHOUT_MS / 1000}s to bank ${solForWeight(p.weight)} SOL. You are still killable.`,
           agent: agentState(p, world, now),
         },
       };
     }
 
     case 'deposit': {
-      // Credits the wallet that SENT the $MYTH on-chain — independent of any
-      // session. Join with that wallet's auth to spend the tickets.
-      const result = await verifyDeposit(String(body.signature || ''));
+      // Credits the wallet that SENT the SOL on-chain — independent of any
+      // session. Join with that wallet's auth to spawn with the deposit.
+      const result = await verifySolDepositWithRetry(String(body.signature || ''));
       if (!result.ok) return { status: 200, data: { ok: false, error: result.reason } };
-      const balance = world.creditDeposit(result.wallet, result.tickets);
+      const lamports = world.creditSolDeposit(result.wallet, result.lamports);
       return {
         status: 200,
-        data: { ok: true, wallet: result.wallet, tickets_added: result.tickets, balance },
+        data: { ok: true, wallet: result.wallet, sol_deposited: result.lamports / 1e9, balance_sol: lamports / 1e9 },
       };
     }
 
@@ -209,22 +219,18 @@ export async function handleAgentAction(body: Record<string, unknown>, deps: Age
           immune: q.immuneUntil > now,
         }))
         .sort((a, b) => (a.distance ?? 0) - (b.distance ?? 0));
-      const food = world.food.map((f) => withDist({ id: f.id, x: f.x, y: f.y, z: f.z, value: FOOD_WEIGHT }))
-        .sort((a, b) => (a.distance ?? 0) - (b.distance ?? 0));
+      const snap = world.snapshot(now);
       return {
         status: 200,
         data: {
           ok: true,
           server_time: new Date(now).toISOString(),
           phase: world.phase,
-          event_ends_in_ms: world.phase === 'live' ? Math.max(0, world.eventEndsAt - now)
-            : world.phase === 'upcoming' ? Math.max(0, world.eventStartsAt - now) : 0,
-          prize_pool_fish: prizePoolFish(world.ticketsStaked),
-          alive: world.snapshot(now).alive,
+          tank_sol: snap.tankSol,        // total SOL staked across all fish
+          alive: snap.alive,
           self: p ? agentState(p, world, now) : null,
           players,
-          food,
-          counts: { players: players.length + (p ? 1 : 0), food: food.length },
+          counts: { players: players.length + (p ? 1 : 0) },
           rules: GAME_RULES,
         },
       };
@@ -255,7 +261,7 @@ export async function handleAgentAction(body: Record<string, unknown>, deps: Age
     default:
       return {
         status: 400,
-        data: { ok: false, error: `Unknown action '${action}'. Valid: join, move, bite, respawn, deposit, look, status, chat, listen, eat (deprecated).` },
+        data: { ok: false, error: `Unknown action '${action}'. Valid: join, move, bite, cashout, respawn, deposit, look, status, chat, listen.` },
       };
   }
 }

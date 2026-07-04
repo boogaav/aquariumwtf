@@ -8,11 +8,15 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
-  TANK_HALF, INITIAL_WEIGHT, MIN_WEIGHT, FOOD_WEIGHT, MAX_FOOD, FOOD_SPAWN_MS,
+  TANK_HALF, MIN_WEIGHT,
   BITE_COOLDOWN_MS, SPAWN_IMMUNITY_MS, EVENT_DURATION_MS, AGENT_TIMEOUT_MS,
-  ENTRY_COST_TOKENS, prizePoolFish, payoutSplit,
-  speedFor, eatRadiusFor, biteRangeFor, biteDamage, decayPerSecond,
+  PRIZE_POOL_WALLET, LAMPORTS_PER_SOL, MIN_DEPOSIT_SOL, CASHOUT_MS,
+  weightForSol, solForWeight, solToLamports,
+  speedFor, biteRangeFor, biteDamage,
 } from '../../shared/constants';
+
+/** Treasury "house" demo account — free, showcase-only, excluded from payouts. */
+const DEMO_TICKETS = 999;
 import type { GameEvent, NetFood, NetPlayer, Phase, SnapshotMsg, Standing } from '../../shared/protocol';
 
 function shortWallet(w: string | null): string {
@@ -22,6 +26,16 @@ function shortWallet(w: string | null): string {
 /** Payout rank: most kills, then biggest, then earliest into the tank. */
 function rankSurvivors(a: Player, b: Player): number {
   return b.kills - a.kills || b.weight - a.weight || a.joinedAt - b.joinedAt;
+}
+
+/**
+ * Optional durable persistence. Implemented by store.ts (Supabase); omitted in
+ * tests / local dev (then the world is purely in-memory). All calls are
+ * fire-and-forget — the simulation never awaits the database.
+ */
+export interface WorldStore {
+  saveBalance(wallet: string, tickets: number): void;
+  saveStaked(eventStartsAt: number, ticketsStaked: number): void;
 }
 
 export interface Vec3 { x: number; y: number; z: number }
@@ -34,20 +48,26 @@ export interface Player {
   name: string;
   color: string;
   isBot: boolean;
+  /** Treasury demo fish — plays free to showcase the tank, never wins. */
+  house: boolean;
   /** Solana wallet (base58). Required for humans; optional for agents. */
   wallet: string | null;
   pos: Vec3;
   vel: Vec3;
   desired: Vec3;            // unit direction the player wants to swim
   moveTarget: Vec3 | null;  // agents steer toward a point; cleared on arrival
-  weight: number;
+  weight: number;           // SOL inside the fish × WEIGHT_PER_SOL
   maxWeight: number;
   kills: number;
   /** Entry-token balance. Demo top-up at join until on-chain deposits land. */
   tokens: number;
+  /** Verified deposited lamports awaiting spawn (consumed → fish weight). */
+  depositLamports: number;
+  /** 0 = not cashing out; else the timestamp the wind-down completes. */
+  cashOutAt: number;
   dead: boolean;
-  spectator: boolean;       // joined mid-round, waiting for the next one
-  participant: boolean;     // counted in the current round
+  spectator: boolean;       // joined, waiting to spawn (no deposit yet)
+  participant: boolean;     // swimming in the tank
   immuneUntil: number;
   lastBiteAt: number;
   killerName: string;
@@ -78,28 +98,48 @@ function randomPos(): Vec3 {
 
 export class World {
   players = new Map<string, Player>();
+  /** No plankton in the SOL game (free weight would mint unbacked SOL). */
   food: Food[] = [];
-  phase: Phase = 'upcoming';
-  /** Fixed wall-clock survival window. */
+  /** The tank is a continuous cash game — always live, no timer. */
+  phase: Phase = 'live';
+  // Kept for snapshot/protocol compatibility; unused in the continuous game.
   readonly eventStartsAt: number;
   readonly eventEndsAt: number;
-  /** Tickets staked into the event (entries + re-entries) — grows the prize. */
   ticketsStaked = 0;
-  /** Final survivors of the event (the ranks board). Empty until the buzzer. */
   hallOfFame: { name: string; wallet: string; weight: number; kills: number; share: number; at: number }[] = [];
 
   private events: GameEvent[] = [];
   private lastTickAt = 0;
-  private lastFoodSpawnAt = 0;
-  private foodSeq = 0;
   private secretIndex = new Map<string, string>(); // secret → player id
   /** Ticket balances of signed-in wallets, kept across disconnects. */
   private walletBalances = new Map<string, number>();
+  /** Verified SOL deposits (lamports) awaiting spawn, per wallet. */
+  private solDeposits = new Map<string, number>();
+  /** Cashed-out SOL (lamports) awaiting on-chain payout (Phase 2), per wallet. */
+  pendingWithdrawals = new Map<string, number>();
+  private store?: WorldStore;
+  /**
+   * Complete roster of everyone who has entered this event, RETAINED after a
+   * fish dies or disconnects — the survivor board's source of truth so the
+   * record never loses a player. Keyed by wallet (stable across rejoin) or,
+   * for wallet-less agents, their session id.
+   */
+  private roster = new Map<string, { name: string; wallet: string; weight: number; kills: number; bot: boolean; alive: boolean }>();
 
-  constructor(opts: { startsAt?: number; endsAt?: number } = {}) {
+  constructor(opts: { startsAt?: number; endsAt?: number; store?: WorldStore } = {}) {
     const start = opts.startsAt ?? Date.now();
     this.eventStartsAt = start;
     this.eventEndsAt = opts.endsAt ?? start + EVENT_DURATION_MS;
+    this.store = opts.store;
+  }
+
+  /**
+   * Restore persisted economy state at boot (before any player joins): wallet
+   * ticket balances and the staked prize-pool counter for THIS event window.
+   */
+  hydrate(balances: Map<string, number>, ticketsStaked: number): void {
+    this.walletBalances = new Map(balances);
+    this.ticketsStaked = ticketsStaked;
   }
 
   // ─── joining / leaving ───────────────────────────────────────────
@@ -121,27 +161,27 @@ export class World {
       if (walletInUse) return { error: 'This wallet is already in the tank (another tab or device?)' };
     }
 
+    const house = !!wallet && wallet === PRIZE_POOL_WALLET;
     const player: Player = {
       id: randomUUID().slice(0, 8),
       secret: isBot ? randomUUID() : null,
       name: trimmed,
       color: color || '#70a1ff',
       isBot,
+      house,
       wallet,
       pos: randomPos(),
       vel: { x: 0, y: 0, z: 0 },
       desired: { x: 0, y: 0, z: 0 },
       moveTarget: null,
-      weight: INITIAL_WEIGHT,
-      maxWeight: INITIAL_WEIGHT,
+      weight: 1,              // placeholder until enter() sets it from the deposit
+      maxWeight: 1,
       kills: 0,
-      // Tickets are bought on-chain ($FISH). Wallets resume their saved
-      // balance; everyone else starts at zero and spectates. DEV bypass funds
-      // wallet-less testers so gameplay is playable without the token.
-      tokens: wallet ? this.walletBalances.get(wallet) ?? 0
-        : (!isBot && process.env.DEV_ALLOW_NO_WALLET === '1' ? 3 : 0),
+      tokens: 0,              // legacy field, unused in the SOL game
+      depositLamports: 0,
+      cashOutAt: 0,
       dead: false,
-      spectator: true,        // a watching ghost until they spend a ticket
+      spectator: true,        // a watching ghost until they stake a deposit
       participant: false,
       immuneUntil: now + SPAWN_IMMUNITY_MS,
       lastBiteAt: 0,
@@ -154,17 +194,21 @@ export class World {
     this.players.set(player.id, player);
     if (player.secret) this.secretIndex.set(player.secret, player.id);
     this.emit({ kind: 'join', name: player.name });
-    // Holding a ticket? Drop straight into the tank (matches "Enter the Tank").
-    if (this.phase !== 'ended' && player.tokens >= ENTRY_COST_TOKENS) {
-      this.enter(player.id, now);
-    }
+    // Deposited SOL (or the house demo) drops you straight into the tank.
+    const funded = house || (wallet ? (this.solDeposits.get(wallet) ?? 0) >= solToLamports(MIN_DEPOSIT_SOL) : false);
+    if (funded) this.enter(player.id, now);
     return { player };
   }
 
   leave(id: string) {
     const p = this.players.get(id);
     if (!p) return;
-    if (p.wallet) this.walletBalances.set(p.wallet, p.tokens);
+    if (p.wallet) {
+      this.walletBalances.set(p.wallet, p.tokens);
+      this.store?.saveBalance(p.wallet, p.tokens);
+    }
+    // Keep departed participants on the survivor board, marked no longer alive.
+    this.recordRoster(p, false);
     this.players.delete(id);
     if (p.secret) this.secretIndex.delete(p.secret);
     this.emit({ kind: 'leave', name: p.name });
@@ -181,14 +225,17 @@ export class World {
     if (live) {
       live.tokens += tickets;
       this.walletBalances.set(wallet, live.tokens);
+      this.store?.saveBalance(wallet, live.tokens);
       return live.tokens;
     }
     const balance = (this.walletBalances.get(wallet) ?? 0) + tickets;
     this.walletBalances.set(wallet, balance);
+    this.store?.saveBalance(wallet, balance);
     return balance;
   }
 
   balanceOf(wallet: string): number {
+    if (wallet === PRIZE_POOL_WALLET) return DEMO_TICKETS;   // treasury plays free
     const live = [...this.players.values()].find((p) => p.wallet === wallet);
     return live ? live.tokens : this.walletBalances.get(wallet) ?? 0;
   }
@@ -241,13 +288,11 @@ export class World {
     const dt = this.lastTickAt === 0 ? 0.05 : clamp((now - this.lastTickAt) / 1000, 0, 0.25);
     this.lastTickAt = now;
 
-    this.updatePhase(now);
     this.dropStaleAgents(now);
     this.movePlayers(now, dt);
-    this.applyDecay(now, dt);
     this.processBites(now);
-    this.eatFood(now);
-    this.spawnFood(now);
+    this.processCashouts(now);
+    this.syncRoster();
   }
 
   drainEvents(): GameEvent[] {
@@ -274,65 +319,65 @@ export class World {
         spectator: p.spectator,
         immune: p.immuneUntil > now,
         bot: p.isBot,
+        house: p.house,
         tokens: p.tokens,
+        cashOutMsLeft: p.cashOutAt ? Math.max(0, p.cashOutAt - now) : 0,
         wallet: shortWallet(p.wallet),
       })),
       food: this.food,
       alive: this.aliveParticipants().length,
-      prizeFish: prizePoolFish(this.ticketsStaked),
+      prizeFish: 0,
+      tankSol: round2([...this.players.values()]
+        .filter((p) => p.participant && !p.dead && !p.house)
+        .reduce((sum, p) => sum + solForWeight(p.weight), 0)),
+      standings: [...this.roster.values()].map((r): Standing => ({
+        name: r.name, weight: r.weight, kills: r.kills, alive: r.alive, bot: r.bot, wallet: r.wallet,
+      })),
     };
   }
 
-  // ─── survival-event lifecycle (driven by the wall clock) ───────────
+  // ─── SOL cash-game economy ─────────────────────────────────────────
 
-  private updatePhase(now: number) {
-    const next: Phase = now < this.eventStartsAt ? 'upcoming' : now < this.eventEndsAt ? 'live' : 'ended';
-    if (next === this.phase) return;
-    const prev = this.phase;
-    this.phase = next;
-    if (next === 'live' && prev === 'upcoming') this.beginLive(now);
-    if (next === 'ended') this.endEvent(now);
+  /** Credit a verified on-chain SOL deposit (lamports) to a wallet. It funds
+   *  the fish's starting weight on the next enter(). */
+  creditSolDeposit(wallet: string, lamports: number): number {
+    const total = (this.solDeposits.get(wallet) ?? 0) + lamports;
+    this.solDeposits.set(wallet, total);
+    return total;
   }
 
-  /** Combat opens: give every fish already in the tank a fresh, fair start. */
-  private beginLive(now: number) {
-    for (const p of this.players.values()) {
-      if (!p.participant) continue;
-      p.dead = false;
-      p.weight = INITIAL_WEIGHT;
-      p.maxWeight = INITIAL_WEIGHT;
-      p.kills = 0;
-      p.killerName = '';
-      p.pos = randomPos();
-      p.vel = { x: 0, y: 0, z: 0 };
-      p.immuneUntil = now + SPAWN_IMMUNITY_MS;
-      p.lastBiteAt = 0;
-      p.biteQueued = null;
-      p.pendingBites = [];
-    }
-    this.emit({ kind: 'event_start', endsAt: this.eventEndsAt });
+  /** Deposited-but-unspawned lamports for a wallet. */
+  depositOf(wallet: string): number {
+    if (wallet === PRIZE_POOL_WALLET) return solToLamports(0.5); // house demo
+    return this.solDeposits.get(wallet) ?? 0;
   }
 
   /**
-   * Spend a ticket to (re-)enter the tank. Handles first entry, late join,
-   * and buy-back after death. As many re-entries as the balance allows.
+   * Spawn (or respawn) the fish, staking deposited SOL into its weight. The
+   * house demo fish spawns free at a fixed size; everyone else needs a deposit.
    */
   enter(id: string, now: number): { ok: true; tokensLeft: number } | { ok: false; reason: string } {
     const p = this.players.get(id);
     if (!p) return { ok: false, reason: 'Unknown player' };
-    if (this.phase === 'ended') return { ok: false, reason: 'The event has ended' };
     if (p.participant && !p.dead) return { ok: false, reason: 'You are already in the tank' };
-    if (p.tokens < ENTRY_COST_TOKENS) return { ok: false, reason: 'You need a ticket to enter' };
 
-    p.tokens -= ENTRY_COST_TOKENS;
-    this.ticketsStaked += ENTRY_COST_TOKENS;   // grows the prize pool
-    if (p.wallet) this.walletBalances.set(p.wallet, p.tokens);
+    let lamports = p.house ? solToLamports(0.5)
+      : p.depositLamports || (p.wallet ? this.solDeposits.get(p.wallet) ?? 0 : 0);
+    if (!p.house && lamports < solToLamports(MIN_DEPOSIT_SOL)) {
+      return { ok: false, reason: `Deposit at least ${MIN_DEPOSIT_SOL} SOL to enter` };
+    }
+    // Stake the deposit into the fish (consumed — it's now the fish's SOL).
+    if (!p.house && p.wallet) { this.solDeposits.delete(p.wallet); this.store?.saveBalance(p.wallet, 0); }
+    p.depositLamports = 0;
 
+    const weight = round2(weightForSol(lamports / LAMPORTS_PER_SOL));
     p.participant = true;
     p.spectator = false;
     p.dead = false;
-    p.weight = INITIAL_WEIGHT;
-    p.maxWeight = Math.max(p.maxWeight, INITIAL_WEIGHT);
+    p.cashOutAt = 0;
+    p.weight = weight;
+    p.maxWeight = Math.max(p.maxWeight, weight);
+    p.kills = 0;
     p.killerName = '';
     p.pos = randomPos();
     p.vel = { x: 0, y: 0, z: 0 };
@@ -342,7 +387,38 @@ export class World {
     p.lastBiteAt = 0;
     p.biteQueued = null;
     this.emit({ kind: 'respawn', name: p.name, playerId: p.id });
-    return { ok: true, tokensLeft: p.tokens };
+    return { ok: true, tokensLeft: 0 };
+  }
+
+  /**
+   * Begin cashing out: a wind-down where the fish stays in the tank and
+   * killable. Survive CASHOUT_MS and processCashouts() pays it out.
+   */
+  requestCashOut(id: string, now: number): { ok: boolean; reason?: string } {
+    const p = this.players.get(id);
+    if (!p) return { ok: false, reason: 'Unknown player' };
+    if (!p.participant || p.dead) return { ok: false, reason: 'You are not in the tank' };
+    if (p.house) return { ok: false, reason: 'The house demo fish cannot cash out' };
+    if (p.cashOutAt) return { ok: false, reason: 'Already cashing out' };
+    p.cashOutAt = now + CASHOUT_MS;
+    return { ok: true };
+  }
+
+  /** Finalize fish whose cash-out wind-down has elapsed: record the pending
+   *  SOL payout (Phase 2 sends it) and remove them from the tank. */
+  private processCashouts(now: number): void {
+    for (const p of this.players.values()) {
+      if (!p.cashOutAt || p.dead || !p.participant) continue;
+      if (now < p.cashOutAt) continue;
+      const lamports = Math.round(solForWeight(p.weight) * LAMPORTS_PER_SOL);
+      if (p.wallet && lamports > 0) {
+        this.pendingWithdrawals.set(p.wallet, (this.pendingWithdrawals.get(p.wallet) ?? 0) + lamports);
+      }
+      this.emit({ kind: 'leave', name: p.name });
+      this.recordRoster(p, false);
+      if (p.secret) this.secretIndex.delete(p.secret);
+      this.players.delete(p.id);
+    }
   }
 
   /** Re-entry after death / late buy-in — same as enter. */
@@ -350,40 +426,29 @@ export class World {
     return this.enter(id, now);
   }
 
-  /**
-   * The buzzer: survivors are ranked (kills, then size) and paid on the
-   * poker-style curve — everyone in the money, the top take the most.
-   */
-  private endEvent(now: number) {
-    const participants = [...this.players.values()].filter((p) => p.participant);
-    const prizeFish = prizePoolFish(this.ticketsStaked);
-
-    // Rank survivors: most kills, then biggest, then earliest in the tank.
-    const survivors = participants
-      .filter((p) => !p.dead)
-      .sort(rankSurvivors);
-    const shares = payoutSplit(prizeFish, survivors.length);
-
-    const toStanding = (p: Player, share?: number): Standing => ({
-      name: p.name, weight: round2(p.weight), kills: p.kills,
-      alive: !p.dead, bot: p.isBot, wallet: shortWallet(p.wallet),
-      ...(share !== undefined ? { share } : {}),
-    });
-
-    const rankedSurvivors = survivors.map((p, i) => toStanding(p, shares[i]));
-    const dead = participants.filter((p) => p.dead).sort((a, b) => b.kills - a.kills || b.weight - a.weight);
-    const standings = [...rankedSurvivors, ...dead.map((p) => toStanding(p))];
-
-    this.hallOfFame = survivors.map((p, i) => ({
-      name: p.name, wallet: shortWallet(p.wallet), weight: round2(p.weight),
-      kills: p.kills, share: shares[i], at: now,
-    }));
-
-    this.emit({ kind: 'event_end', survivors: rankedSurvivors, standings, prizeFish });
+  private aliveParticipants(): Player[] {
+    // House demo fish doesn't count toward the competitor "alive" tally.
+    return [...this.players.values()].filter((p) => p.participant && !p.dead && !p.house);
   }
 
-  private aliveParticipants(): Player[] {
-    return [...this.players.values()].filter((p) => p.participant && !p.dead);
+  /** Stable roster key: wallet if signed in, else the agent's session id. */
+  private rosterKey(p: Player): string {
+    return p.wallet ?? `id:${p.id}`;
+  }
+
+  /** Upsert a participant into the retained roster (the survivor-board log). */
+  private recordRoster(p: Player, alive: boolean): void {
+    if (p.house || !p.participant) return;   // spectators/house never logged
+    this.roster.set(this.rosterKey(p), {
+      name: p.name, wallet: shortWallet(p.wallet),
+      weight: round2(p.weight), kills: p.kills, bot: p.isBot, alive,
+    });
+  }
+
+  /** Refresh every connected participant's roster entry each tick. Departed/
+   *  dead fish keep their last recorded entry, so the log is never lost. */
+  private syncRoster(): void {
+    for (const p of this.players.values()) this.recordRoster(p, !p.dead);
   }
 
   // ─── per-tick systems ─────────────────────────────────────────────
@@ -417,17 +482,6 @@ export class World {
       p.pos.x = clamp(p.pos.x + p.vel.x * dt, -TANK_HALF.x, TANK_HALF.x);
       p.pos.y = clamp(p.pos.y + p.vel.y * dt, -TANK_HALF.y, TANK_HALF.y);
       p.pos.z = clamp(p.pos.z + p.vel.z * dt, -TANK_HALF.z, TANK_HALF.z);
-    }
-  }
-
-  private applyDecay(now: number, dt: number) {
-    if (this.phase !== 'live') return;
-    for (const p of this.players.values()) {
-      if (p.dead || !p.participant) continue;
-      // Floor at 1kg, but never RAISE weight — a bitten fish below 1kg must
-      // stay bitten, otherwise bites against small fish print free mass.
-      const floor = Math.min(p.weight, INITIAL_WEIGHT);
-      p.weight = Math.max(floor, p.weight - decayPerSecond(p.weight) * dt);
     }
   }
 
@@ -497,32 +551,6 @@ export class World {
     }
     attacker.maxWeight = Math.max(attacker.maxWeight, attacker.weight);
     return { ok: true, victim, damage, killed };
-  }
-
-  private eatFood(now: number) {
-    if (this.food.length === 0) return;
-    for (const p of this.players.values()) {
-      if (p.dead || p.spectator) continue;
-      const radius = eatRadiusFor(p.weight);
-      for (let i = this.food.length - 1; i >= 0; i--) {
-        const f = this.food[i];
-        if (dist(p.pos, f) < radius) {
-          this.food.splice(i, 1);
-          p.weight = round2(p.weight + FOOD_WEIGHT);
-          p.maxWeight = Math.max(p.maxWeight, p.weight);
-          this.emit({ kind: 'eat', playerId: p.id, name: p.name, weight: p.weight });
-        }
-      }
-    }
-  }
-
-  private spawnFood(now: number) {
-    if (this.phase !== 'live') return;
-    if (this.food.length >= MAX_FOOD) return;
-    if (now - this.lastFoodSpawnAt < FOOD_SPAWN_MS) return;
-    this.lastFoodSpawnAt = now;
-    const pos = randomPos();
-    this.food.push({ id: `f${this.foodSeq++}`, x: round2(pos.x), y: round2(pos.y), z: round2(pos.z) });
   }
 
   private emit(e: GameEvent) {

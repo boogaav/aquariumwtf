@@ -1,31 +1,31 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { World, Player } from './world';
 import {
-  INITIAL_WEIGHT, SPAWN_IMMUNITY_MS, BITE_COOLDOWN_MS,
-  EVENT_DURATION_MS, AGENT_TIMEOUT_MS, FOOD_WEIGHT,
-  BASE_PRIZE_FISH, POOL_SHARE_FISH, prizePoolFish,
-  biteDamage,
+  SPAWN_IMMUNITY_MS, BITE_COOLDOWN_MS, AGENT_TIMEOUT_MS,
+  CASHOUT_MS, MIN_DEPOSIT_SOL,
+  weightForSol, solForWeight, solToLamports, biteDamage,
 } from '../../shared/constants';
 
-const START = 1_000_000;            // event start (fake clock)
-const END = START + EVENT_DURATION_MS;
-const LIVE = START + 1000;          // a moment inside the live window
-const FUND = 5;                     // tickets each test player is funded with
+const NOW = 1_000_000;
 
-/** A world whose survival window is [START, END]. */
+/** A fresh continuous tank (always live, no timer). */
 function freshWorld(): World {
-  const w = new World({ startsAt: START, endsAt: END });
-  w.tick(START + 1); // → live
+  const w = new World();
+  w.tick(NOW);
   return w;
 }
 
-/** Join a funded player (fake wallet + FUND tickets) — auto-enters. */
-function joinPlayer(world: World, name: string, now = LIVE, isBot = false): Player {
-  if (!isBot) world.creditDeposit(`WALLET_${name}`, FUND);
-  const result = world.join(name, '#fff', isBot, now, isBot ? null : `WALLET_${name}`);
-  if ('error' in result) throw new Error(result.error);
-  if (isBot) { result.player.tokens = FUND; world.enter(result.player.id, now); }
-  return result.player;
+/**
+ * Join a fish funded with `sol` SOL — auto-enters with weight ∝ SOL.
+ * Humans deposit to their wallet; bots stake directly (no wallet).
+ */
+function joinFish(world: World, name: string, sol = 0.3, now = NOW, isBot = false): Player {
+  const wallet = isBot ? null : `WALLET_${name}`;
+  if (wallet) world.creditSolDeposit(wallet, solToLamports(sol));
+  const r = world.join(name, '#fff', isBot, now, wallet);
+  if ('error' in r) throw new Error(r.error);
+  if (isBot) { r.player.depositLamports = solToLamports(sol); world.enter(r.player.id, now); }
+  return r.player;
 }
 
 function setUpFight(a: Player, b: Player, now: number) {
@@ -37,144 +37,92 @@ function setUpFight(a: Player, b: Player, now: number) {
   b.lastBiteAt = 0;
 }
 
-describe('event lifecycle', () => {
-  it('is upcoming before start, live during, ended after', () => {
-    const w = new World({ startsAt: START, endsAt: END });
-    expect(w.phase).toBe('upcoming');
-    w.tick(START - 1000);
-    expect(w.phase).toBe('upcoming');
-    w.tick(START + 1);
-    expect(w.phase).toBe('live');
-    w.tick(END + 1);
-    expect(w.phase).toBe('ended');
+describe('deposit → spawn', () => {
+  let world: World;
+  beforeEach(() => { world = freshWorld(); });
+
+  it('is always live (continuous, no timer)', () => {
+    expect(world.phase).toBe('live');
+    world.tick(NOW + 999_999_999);
+    expect(world.phase).toBe('live');
   });
 
-  it('emits event_start when combat opens and event_end at the buzzer', () => {
-    const w = new World({ startsAt: START, endsAt: END });
-    w.tick(START + 1);
-    expect(w.drainEvents().some((e) => e.kind === 'event_start')).toBe(true);
-    joinPlayer(w, 'A'); joinPlayer(w, 'B');
-    w.drainEvents();
-    w.tick(END + 1);
-    const end = w.drainEvents().find((e) => e.kind === 'event_end');
-    expect(end && end.kind === 'event_end').toBe(true);
+  it('spawns a fish whose weight is its deposited SOL', () => {
+    const a = joinFish(world, 'A', 0.3);
+    expect(a.participant).toBe(true);
+    expect(a.spectator).toBe(false);
+    expect(a.weight).toBeCloseTo(weightForSol(0.3), 6);   // 0.3 SOL → weight 3
   });
 
-  it('grants fresh immunity to pre-entered fish when the event goes live', () => {
-    const w = new World({ startsAt: START, endsAt: END });
-    // pre-enter during 'upcoming'
-    w.creditDeposit('WALLET_Early', FUND);
-    const r = w.join('Early', '#fff', false, START - 5000, 'WALLET_Early');
+  it('a wallet with no deposit joins as a spectator', () => {
+    const r = world.join('Broke', '#fff', false, NOW, 'WALLET_BROKE');
     if ('error' in r) throw new Error(r.error);
-    expect(r.player.participant).toBe(true);
-    w.tick(START + 1);  // → live, beginLive resets immunity
-    expect(r.player.immuneUntil).toBeGreaterThanOrEqual(START + SPAWN_IMMUNITY_MS);
+    expect(r.player.spectator).toBe(true);
+    expect(r.player.participant).toBe(false);
+  });
+
+  it('the tank total SOL is the sum of fish weights', () => {
+    joinFish(world, 'A', 0.4);
+    joinFish(world, 'B', 0.6);
+    expect(world.snapshot(NOW).tankSol).toBeCloseTo(1.0, 6);
   });
 });
 
-describe('joining & entering', () => {
+describe('conservation: kill takes all SOL', () => {
+  it('the killer absorbs 100% of the victim weight (zero-sum)', () => {
+    const world = freshWorld();
+    const a = joinFish(world, 'A', 0.5);   // weight 5
+    const b = joinFish(world, 'B', 0.2);   // weight 2
+    const before = a.weight + b.weight;
+    const now = NOW + SPAWN_IMMUNITY_MS + 1000;
+    setUpFight(a, b, now);
+    let killed = false;
+    for (let i = 0; i < 30 && !killed; i++) {
+      const r = world.performBite(a, b.id, now + i * (BITE_COOLDOWN_MS + 50));
+      if (r.ok && r.killed) killed = true;
+    }
+    expect(killed).toBe(true);
+    expect(b.dead).toBe(true);
+    expect(a.kills).toBe(1);
+    expect(a.weight).toBeCloseTo(before, 2);   // SOL is conserved — nothing minted/lost
+  });
+
+  it('no plankton and no decay — weight is stable without combat', () => {
+    const world = freshWorld();
+    const a = joinFish(world, 'A', 0.5);
+    const w0 = a.weight;
+    for (let i = 1; i <= 10; i++) world.tick(NOW + i * 1000);
+    expect(a.weight).toBe(w0);
+    expect(world.snapshot(NOW).food).toHaveLength(0);
+  });
+});
+
+describe('cash-out', () => {
   let world: World;
   beforeEach(() => { world = freshWorld(); });
 
-  it('rejects duplicate names', () => {
-    joinPlayer(world, 'Nemo');
-    expect(world.join('nemo', '#fff', false, LIVE, 'WALLET_x')).toHaveProperty('error');
+  it('pays out the fish weight as SOL after the wind-down, then despawns it', () => {
+    const a = joinFish(world, 'A', 0.4);   // weight 4
+    expect(world.requestCashOut(a.id, NOW).ok).toBe(true);
+    world.tick(NOW + CASHOUT_MS - 100);    // still winding down
+    expect(world.players.has(a.id)).toBe(true);
+    world.tick(NOW + CASHOUT_MS + 100);    // buzzer
+    expect(world.players.has(a.id)).toBe(false);
+    expect(world.pendingWithdrawals.get('WALLET_A')).toBe(solToLamports(solForWeight(4))); // 0.4 SOL
   });
 
-  it('rejects wallet-less humans (no dev bypass)', () => {
-    expect(world.join('NoWallet', '#fff', false, LIVE, null)).toHaveProperty('error');
+  it('pays nothing if the fish is killed during the wind-down', () => {
+    const a = joinFish(world, 'A', 0.4);
+    world.requestCashOut(a.id, NOW);
+    a.dead = true;                          // killed mid-cashout
+    world.tick(NOW + CASHOUT_MS + 100);
+    expect(world.pendingWithdrawals.has('WALLET_A')).toBe(false);
   });
 
-  it('a ticket-holder auto-enters as a participant on join', () => {
-    const p = joinPlayer(world, 'A');
-    expect(p.participant).toBe(true);
-    expect(p.spectator).toBe(false);
-    expect(p.tokens).toBe(FUND - 1);          // spent one entering
-    expect(world.ticketsStaked).toBe(1);
-  });
-
-  it('a wallet with no tickets joins as a spectator', () => {
-    world.join('Broke', '#fff', false, LIVE, 'WALLET_BROKE');
-    const broke = [...world.players.values()].find((p) => p.name === 'Broke')!;
-    expect(broke.spectator).toBe(true);
-    expect(broke.participant).toBe(false);
-    expect(world.ticketsStaked).toBe(0);
-  });
-});
-
-describe('prize pool', () => {
-  let world: World;
-  beforeEach(() => { world = freshWorld(); });
-
-  it('starts at the base and grows by each staked ticket (half to pool)', () => {
-    expect(prizePoolFish(0)).toBe(BASE_PRIZE_FISH);
-    joinPlayer(world, 'A');           // +1 ticket
-    joinPlayer(world, 'B');           // +1 ticket
-    expect(world.snapshot(LIVE).prizeFish).toBe(prizePoolFish(2));
-    expect(world.snapshot(LIVE).prizeFish).toBe(BASE_PRIZE_FISH + 2 * POOL_SHARE_FISH);
-  });
-
-  it('counts re-entries toward the pool too', () => {
-    const a = joinPlayer(world, 'A');
-    a.dead = true;
-    world.respawn(a.id, LIVE + 100);
-    expect(world.ticketsStaked).toBe(2);
-  });
-});
-
-describe('survival payout (poker-style)', () => {
-  it('ranks survivors by kills and pays top-heavy, summing to the pool', () => {
-    const world = freshWorld();
-    const a = joinPlayer(world, 'A');
-    const b = joinPlayer(world, 'B');
-    const c = joinPlayer(world, 'C');
-    c.dead = true;            // C does not survive — out of the money
-    a.kills = 3;              // A out-fought B
-    b.kills = 1;
-    world.drainEvents();
-    world.tick(END + 1);
-    const end = world.drainEvents().find((e) => e.kind === 'event_end');
-    if (!end || end.kind !== 'event_end') throw new Error('no event_end');
-
-    expect(end.survivors.map((s) => s.name)).toEqual(['A', 'B']);   // ranked by kills
-    expect(end.prizeFish).toBe(prizePoolFish(3));
-    const [a1, b1] = end.survivors;
-    expect((a1.share ?? 0)).toBeGreaterThan(b1.share ?? 0);          // top gets more
-    expect((b1.share ?? 0)).toBeGreaterThan(0);                      // but everyone is paid
-    expect((a1.share ?? 0) + (b1.share ?? 0)).toBe(end.prizeFish);   // sums to pool
-  });
-
-  it('pays nobody when there are no survivors (pool unclaimed)', () => {
-    const world = freshWorld();
-    const a = joinPlayer(world, 'A');
-    const b = joinPlayer(world, 'B');
-    a.dead = true; b.dead = true;
-    world.drainEvents();
-    world.tick(END + 1);
-    const end = world.drainEvents().find((e) => e.kind === 'event_end');
-    if (!end || end.kind !== 'event_end') throw new Error('no event_end');
-    expect(end.survivors).toHaveLength(0);
-  });
-
-  it('a lone survivor takes the whole pool', () => {
-    const world = freshWorld();
-    const a = joinPlayer(world, 'A');
-    const b = joinPlayer(world, 'B');
-    b.dead = true;
-    world.tick(END + 1);
-    const end = world.drainEvents().find((e) => e.kind === 'event_end');
-    if (!end || end.kind !== 'event_end') throw new Error('no event_end');
-    expect(end.survivors).toHaveLength(1);
-    expect(end.survivors[0].share).toBe(end.prizeFish);
-  });
-
-  it('records ranked survivors with shares in the hall of fame', () => {
-    const world = freshWorld();
-    joinPlayer(world, 'A');
-    joinPlayer(world, 'B');
-    world.tick(END + 1);
-    expect(world.hallOfFame.map((h) => h.name).sort()).toEqual(['A', 'B']);
-    expect(world.hallOfFame[0].share).toBeGreaterThan(0);
+  it('rejects cashing out when not in the tank', () => {
+    const r = world.join('Ghost', '#fff', false, NOW, 'WALLET_Ghost');
+    if ('error' in r) throw new Error(r.error);
+    expect(world.requestCashOut(r.player.id, NOW).ok).toBe(false); // spectator, no deposit
   });
 });
 
@@ -185,9 +133,9 @@ describe('bites', () => {
 
   beforeEach(() => {
     world = freshWorld();
-    a = joinPlayer(world, 'A');
-    b = joinPlayer(world, 'B');
-    now = LIVE + SPAWN_IMMUNITY_MS + 1000;
+    a = joinFish(world, 'A', 0.3);
+    b = joinFish(world, 'B', 0.3);
+    now = NOW + SPAWN_IMMUNITY_MS + 1000;
     setUpFight(a, b, now);
   });
 
@@ -200,12 +148,13 @@ describe('bites', () => {
     expect(b.weight).toBeCloseTo(2 - dmg, 2);
   });
 
-  it('kills a victim dropped below the floor', () => {
+  it('kills a victim dropped below the floor and takes its SOL', () => {
     a.weight = 100; b.weight = 0.5;
     const r = world.performBite(a, b.id, now);
     expect(r.ok && r.killed).toBe(true);
     expect(b.dead).toBe(true);
     expect(a.kills).toBe(1);
+    expect(a.weight).toBeCloseTo(100.5, 2);   // absorbed B's full weight
   });
 
   it('enforces the cooldown', () => {
@@ -218,45 +167,56 @@ describe('bites', () => {
     b.immuneUntil = now + 1000;
     expect(world.performBite(a, b.id, now).ok).toBe(false);
   });
-
-  it('refuses combat outside the live window', () => {
-    const w = new World({ startsAt: START, endsAt: END });
-    w.tick(START - 1000); // upcoming
-    const p1 = joinPlayer(w, 'X', START - 1000);
-    const p2 = joinPlayer(w, 'Y', START - 1000);
-    setUpFight(p1, p2, START - 1000);
-    expect(w.performBite(p1, p2.id, START - 1000).ok).toBe(false);
-  });
 });
 
-describe('food', () => {
-  it('is eaten on contact, exactly once', () => {
-    const world = freshWorld();
-    const a = joinPlayer(world, 'A');
-    const b = joinPlayer(world, 'B');
-    world.food.push({ id: 'test-food', x: 0, y: 0, z: 0 });
-    a.pos = { x: 0.5, y: 0, z: 0 };
-    b.pos = { x: -0.5, y: 0, z: 0 };
-    world.tick(LIVE + 100);
-    expect(a.weight + b.weight).toBeCloseTo(INITIAL_WEIGHT * 2 + FOOD_WEIGHT, 2);
-    expect(world.food.find((f) => f.id === 'test-food')).toBeUndefined();
+describe('survivor board roster', () => {
+  it('keeps dead AND disconnected fish in the standings log', () => {
+    const w = freshWorld();
+    const a = joinFish(w, 'A', 0.3);
+    const b = joinFish(w, 'B', 0.3);
+    w.tick(NOW + 10);
+    let s = w.snapshot(NOW).standings;
+    expect(s.map((x) => x.name).sort()).toEqual(['A', 'B']);
+    expect(s.every((x) => x.alive)).toBe(true);
+
+    b.dead = true;
+    w.tick(NOW + 20);
+    w.leave(b.id);
+    w.tick(NOW + 30);
+    s = w.snapshot(NOW).standings;
+    expect(s.map((x) => x.name).sort()).toEqual(['A', 'B']);
+    expect(s.find((x) => x.name === 'B')!.alive).toBe(false);
+    expect(s.find((x) => x.name === 'A')!.alive).toBe(true);
+    expect(w.players.has(b.id)).toBe(false);
+    void a;
   });
 });
 
 describe('agents', () => {
   it('removes agents that go silent past the timeout', () => {
     const world = freshWorld();
-    const bot = joinPlayer(world, 'Bot', LIVE, true);
-    joinPlayer(world, 'Human', LIVE);
-    world.tick(LIVE + AGENT_TIMEOUT_MS - 1000);
+    const bot = joinFish(world, 'Bot', 0.3, NOW, true);
+    joinFish(world, 'Human', 0.3);
+    world.tick(NOW + AGENT_TIMEOUT_MS - 1000);
     expect(world.players.has(bot.id)).toBe(true);
-    world.tick(LIVE + AGENT_TIMEOUT_MS + 1000);
+    world.tick(NOW + AGENT_TIMEOUT_MS + 1000);
     expect(world.players.has(bot.id)).toBe(false);
   });
 
   it('never exposes agent secrets in snapshots', () => {
     const world = freshWorld();
-    const bot = joinPlayer(world, 'Bot', LIVE, true);
-    expect(JSON.stringify(world.snapshot(LIVE))).not.toContain(bot.secret!);
+    const bot = joinFish(world, 'Bot', 0.3, NOW, true);
+    expect(JSON.stringify(world.snapshot(NOW))).not.toContain(bot.secret!);
+  });
+});
+
+describe('deposit validation', () => {
+  it('requires at least the minimum deposit to enter', () => {
+    const world = freshWorld();
+    const wallet = 'WALLET_Tiny';
+    world.creditSolDeposit(wallet, solToLamports(MIN_DEPOSIT_SOL / 2)); // below min
+    const r = world.join('Tiny', '#fff', false, NOW, wallet);
+    if ('error' in r) throw new Error(r.error);
+    expect(r.player.spectator).toBe(true);  // not funded enough → spectator
   });
 });

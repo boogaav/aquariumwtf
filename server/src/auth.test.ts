@@ -3,6 +3,7 @@ import nacl from 'tweetnacl';
 import bs58 from 'bs58';
 import { issueNonce, verifyLogin, loginMessage, isValidPubkey } from './auth';
 import { World } from './world';
+import { solToLamports } from '../../shared/constants';
 
 function makeWallet() {
   const kp = nacl.sign.keyPair();
@@ -61,41 +62,33 @@ describe('Sign-In-With-Solana', () => {
   });
 });
 
-describe('wallet-bound balances', () => {
+describe('wallet-bound deposits', () => {
   const T0 = 1_000_000;
-  // An already-ended world: join never auto-enters, so balances are testable
-  // in isolation (no ticket spent on entry).
-  const endedWorld = () => {
-    const w = new World({ startsAt: T0 - 2000, endsAt: T0 - 1000 });
-    w.tick(T0);
-    return w;
-  };
+  const plainWorld = () => { const w = new World(); w.tick(T0); return w; };
 
-  it('persists a wallet balance across leave/rejoin', () => {
-    const world = endedWorld();
+  it('holds a credited SOL deposit for a wallet until it spawns', () => {
+    const world = plainWorld();
     const w = makeWallet();
-    const r1 = world.join('Fish1', '#fff', false, T0, w.pubkey);
-    if ('error' in r1) throw new Error(r1.error);
-    r1.player.tokens = 2;            // bought some
-    world.leave(r1.player.id);
-
-    const r2 = world.join('Fish1', '#fff', false, T0 + 1000, w.pubkey);
-    if ('error' in r2) throw new Error(r2.error);
-    expect(r2.player.tokens).toBe(2);  // balance survived
-    expect(r2.player.wallet).toBe(w.pubkey);
+    world.creditSolDeposit(w.pubkey, solToLamports(0.5));
+    expect(world.depositOf(w.pubkey)).toBe(solToLamports(0.5));
+    // Joining with that wallet spawns a fish staking the deposit.
+    const r = world.join('Whale', '#fff', false, T0, w.pubkey);
+    if ('error' in r) throw new Error(r.error);
+    expect(r.player.participant).toBe(true);
+    expect(world.depositOf(w.pubkey)).toBe(0);   // consumed into the fish
   });
 
-  it('starts new wallets at zero tickets and rejects wallet-less humans', () => {
-    const world = endedWorld();
+  it('a new wallet has no deposit and spectates; wallet-less humans are rejected', () => {
+    const world = plainWorld();
     const w = makeWallet();
     const r = world.join('Fresh', '#fff', false, T0, w.pubkey);
     if ('error' in r) throw new Error(r.error);
-    expect(r.player.tokens).toBe(0);
+    expect(r.player.spectator).toBe(true);
     expect(world.join('NoWallet', '#fff', false, T0)).toHaveProperty('error');
   });
 
   it('blocks the same wallet from joining twice concurrently', () => {
-    const world = endedWorld();
+    const world = plainWorld();
     const w = makeWallet();
     const r1 = world.join('TabOne', '#fff', false, T0, w.pubkey);
     expect('player' in r1).toBe(true);
@@ -104,7 +97,7 @@ describe('wallet-bound balances', () => {
   });
 
   it('never leaks full wallet addresses in snapshots', () => {
-    const world = endedWorld();
+    const world = plainWorld();
     const w = makeWallet();
     const r = world.join('Whale', '#fff', false, T0, w.pubkey);
     if ('error' in r) throw new Error(r.error);
