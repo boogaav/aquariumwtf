@@ -1,0 +1,23 @@
+{
+  "name": "aquarium-treasury",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "test": "anchor test",
+    "lint": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@coral-xyz/anchor": "^0.30.1"
+  },
+  "devDependencies": {
+    "@types/bn.js": "^5.1.5",
+    "@types/chai": "^4.3.11",
+    "@types/mocha": "^10.0.6",
+    "@types/node": "^20.11.0",
+    "chai": "^4.3.10",
+    "mocha": "^10.3.0",
+    "ts-mocha": "^10.0.0",
+    "tweetnacl": "^1.0.3",
+    "typescript": "^5.3.3"
+  }
+}

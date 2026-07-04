@@ -6,7 +6,7 @@
  * confirm FISH_DECIMALS) in shared/constants.ts and ticket purchases go live.
  * Gameplay is testable now via the server's DEV_ALLOW_NO_WALLET flag.
  */
-import { Connection, PublicKey, Transaction } from '@solana/web3.js';
+import { Connection, PublicKey, Transaction, SystemProgram } from '@solana/web3.js';
 import {
   getAssociatedTokenAddressSync,
   createAssociatedTokenAccountIdempotentInstruction,
@@ -19,6 +19,8 @@ import {
   PRIZE_POOL_WALLET,
   TICKET_PRICE_FISH,
   FISH_DECIMALS,
+  SOL_TREASURY_WALLET,
+  solToLamports,
 } from '../../shared/constants';
 import { serverUrl } from '../net/gameClient';
 
@@ -77,6 +79,39 @@ export async function fetchFishPriceUsd(): Promise<number | null> {
   } catch {
     return priceCache?.value ?? null;
   }
+}
+
+/**
+ * Deposit SOL into the game: a native transfer of `sol` (0.1–1.0) to the
+ * treasury. The deposit becomes the fish's starting weight. The USER signs and
+ * sends; we only assemble the tx. Returns the signature for the server to verify.
+ */
+export async function depositSolTx(wallet: WalletContextState, sol: number): Promise<string> {
+  if (!wallet.publicKey || !wallet.sendTransaction) throw new Error('Wallet not connected');
+  const connection = new Connection(SOLANA_RPC, 'confirmed');
+  const tx = new Transaction().add(SystemProgram.transfer({
+    fromPubkey: wallet.publicKey,
+    toPubkey: new PublicKey(SOL_TREASURY_WALLET),
+    lamports: solToLamports(sol),
+  }));
+  const { blockhash } = await connection.getLatestBlockhash('confirmed');
+  tx.recentBlockhash = blockhash;
+  tx.feePayer = wallet.publicKey;
+
+  const signature = await wallet.sendTransaction(tx, connection);
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const res = await fetch(SOLANA_RPC, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getSignatureStatuses', params: [[signature]] }),
+    });
+    const json = await res.json();
+    const st = json?.result?.value?.[0];
+    if (st?.err) throw new Error('Deposit failed on-chain');
+    if (st && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')) return signature;
+  }
+  throw new Error('Deposit not confirmed in time — check your wallet and retry');
 }
 
 /**

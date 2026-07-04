@@ -37,20 +37,50 @@ export const RESULTS_MS = 60_000;   // how long the 'ended' results screen linge
 // Agents (HTTP API) are dropped from the tank if silent for this long
 export const AGENT_TIMEOUT_MS = 10_000;
 
+// ─── SOL cash-game economy ───
+// The tank is a continuous real-money game: a fish's WEIGHT is the SOL inside
+// it. Every fish costs a flat DEPOSIT_SOL to spawn; killing a fish takes ALL its
+// SOL; you cash out your current weight as SOL. Strictly conserved — no free
+// weight (no plankton, no decay) — so the treasury always backs the tank.
+export const LAMPORTS_PER_SOL = 1_000_000_000;
+/** Flat entry deposit — every fish starts at exactly this. */
+export const DEPOSIT_SOL = 0.1;
+export const MIN_DEPOSIT_SOL = DEPOSIT_SOL;
+export const MAX_DEPOSIT_SOL = DEPOSIT_SOL;
+export const DEPOSIT_STEP_SOL = 0.1;
+/** Weight units per SOL. 0.1 SOL → 1.0 weight, 1 SOL → 10 weight. */
+export const WEIGHT_PER_SOL = 10;
+/** Wallet that RECEIVES deposits and (Phase 2) signs withdrawals. Same address
+ *  as the legacy pool wallet; declared as a literal to avoid ordering issues. */
+export const SOL_TREASURY_WALLET = 'BUZkgjP1QjYd9YJcUNhpFXFvQBPiqwGMaZNBecuGvR4M';
+/** Cash-out wind-down: you stay in the tank and killable for this long. */
+export const CASHOUT_MS = 10_000;
+
+export const weightForSol = (sol: number): number => sol * WEIGHT_PER_SOL;
+export const solForWeight = (weight: number): number => weight / WEIGHT_PER_SOL;
+export const solToLamports = (sol: number): number => Math.round(sol * LAMPORTS_PER_SOL);
+
+/** The only valid deposit amount (flat entry). */
+export const DEPOSIT_OPTIONS_SOL: number[] = [DEPOSIT_SOL];
+/** True if `sol` is the flat entry deposit, within lamport rounding. */
+export function isValidDepositSol(sol: number): boolean {
+  return Math.abs(sol - DEPOSIT_SOL) < 1e-9;
+}
+
 // ─── $FISH economy ───
 // 1 game ticket = TICKET_PRICE_FISH $FISH sent to the prize-pool wallet,
 // verified on-chain. No ticket → spectator only. Of each ticket, half is
 // added to the prize pool (on top of the base) and half is BURNED.
 //
-// ⚠️ PLACEHOLDERS until the $FISH token launches — set FISH_MINT (and confirm
-// FISH_DECIMALS) and ticket purchases go live. Until then, on-chain buys can't
-// verify; gameplay is testable via the server's DEV_ALLOW_NO_WALLET flag.
+// $FISH is live: a pump.fun Token-2022 mint, 6 decimals (confirmed on-chain).
+// Ticket purchases transfer TICKET_PRICE_FISH to PRIZE_POOL_WALLET; the server
+// verifies the on-chain transfer before crediting a ticket.
 export const ENTRY_COST_TOKENS = 1;          // tickets charged per entry / re-entry
 export const TICKET_PRICE_FISH = 100_000;    // $FISH per ticket (full entry cost)
 export const POOL_SHARE_FISH = 50_000;       // of each ticket, added to the prize pool
 export const BURN_SHARE_FISH = TICKET_PRICE_FISH - POOL_SHARE_FISH; // 50k burned per ticket
-export const FISH_DECIMALS = 6;              // TODO: confirm against the real mint
-export const FISH_MINT = 'FISH_MINT_ADDRESS_TBD';
+export const FISH_DECIMALS = 6;              // confirmed against the live mint
+export const FISH_MINT = '4F1id46kLCxhpwszcRFRXvj3uzk3eEG5ycXuN5S4pump';
 export const BASE_PRIZE_FISH = 50_000_000;   // 50M $FISH sponsored base prize
 export const PRIZE_POOL_WALLET = 'BUZkgjP1QjYd9YJcUNhpFXFvQBPiqwGMaZNBecuGvR4M';
 /** Total prize $FISH = base + half of every ticket staked into the event. */

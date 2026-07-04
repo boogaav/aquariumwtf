@@ -6,7 +6,7 @@
  * interpolates, plus a tiny pub/sub for events, chat, and phase changes.
  * Nothing here mutates game state locally — inputs go up, snapshots come down.
  */
-import type { GameEvent, NetFood, NetPlayer, Phase, ServerMsg, SnapshotMsg } from '../../shared/protocol';
+import type { GameEvent, NetFood, NetPlayer, Phase, ServerMsg, SnapshotMsg, Standing } from '../../shared/protocol';
 
 export interface RenderPlayer extends NetPlayer {
   /** Interpolated render position, advanced by the render loop. */
@@ -32,6 +32,10 @@ export interface NetState {
   food: NetFood[];
   alive: number;
   prizeFish: number;
+  /** Total SOL staked across all fish in the tank. */
+  tankSol: number;
+  /** Full retained roster (alive + fallen) for the survivor board. */
+  standings: Standing[];
   lastBiteSentAt: number;
   /** Last server error worth surfacing (e.g. respawn rejected). */
   lastError: string;
@@ -52,6 +56,8 @@ export const net: NetState = {
   food: [],
   alive: 0,
   prizeFish: 0,
+  tankSol: 0,
+  standings: [],
   lastBiteSentAt: 0,
   lastError: '',
 };
@@ -177,6 +183,8 @@ function handleMessage(msg: ServerMsg) {
       net.food = msg.food;
       net.alive = msg.alive;
       net.prizeFish = msg.prizeFish;
+      net.tankSol = msg.tankSol ?? 0;
+      net.standings = msg.standings ?? [];
       const seen = new Set<string>();
       for (const p of msg.players) {
         seen.add(p.id);
@@ -276,6 +284,12 @@ export function sendChat(text: string): void {
 export function sendRespawn(): void {
   if (!socket || socket.readyState !== WebSocket.OPEN || !net.joined) return;
   socket.send(JSON.stringify({ t: 'respawn' }));
+}
+
+/** Begin the cash-out wind-down (~10s killable, then your SOL is paid out). */
+export function sendCashout(): void {
+  if (!socket || socket.readyState !== WebSocket.OPEN || !net.joined) return;
+  socket.send(JSON.stringify({ t: 'cashout' }));
 }
 
 /** Redeem an on-chain ticket purchase mid-session. */

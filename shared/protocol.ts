@@ -18,8 +18,12 @@ export interface NetPlayer {
   spectator: boolean;
   immune: boolean;
   bot: boolean;
-  /** Entry tickets left — 1 ticket per entry / re-entry. */
+  /** Treasury "house" demo fish — free, showcase-only, can't win the pool. */
+  house: boolean;
+  /** Legacy ticket field (unused in the SOL cash game). */
   tokens: number;
+  /** >0 while this fish is cashing out (ms left in the vulnerable wind-down). */
+  cashOutMsLeft: number;
   /** Shortened Solana address ("2Whs…pump") when signed in; '' for agents without one. */
   wallet: string;
 }
@@ -66,6 +70,8 @@ export type ClientMsg =
     }
   | { t: 'input'; x: number; y: number; z: number; bite?: boolean }
   | { t: 'respawn' }
+  /** Begin the cash-out wind-down (stay killable ~10s, then paid out). */
+  | { t: 'cashout' }
   /** Claim an on-chain $FISH ticket purchase (tx signature, base58). */
   | { t: 'deposit'; signature: string }
   | { t: 'chat'; text: string }
@@ -81,7 +87,15 @@ export interface SnapshotMsg {
   players: NetPlayer[];
   food: NetFood[];
   alive: number;             // fish currently alive in the event
-  prizeFish: number;         // total prize pool in $FISH (base + tickets)
+  prizeFish: number;         // legacy (unused in the SOL game)
+  /** Total SOL staked across all fish currently in the tank. */
+  tankSol: number;
+  /**
+   * Full roster of everyone who has entered this event — kept even after a
+   * fish dies or disconnects, so the survivor board is a complete log.
+   * `alive` = currently swimming; the rest are fallen (dead or departed).
+   */
+  standings: Standing[];
 }
 
 export type ServerMsg =

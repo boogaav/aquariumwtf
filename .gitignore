@@ -24,3 +24,15 @@ dist-ssr
 *.sw?
 .vercel
 /agent-player.mjs
+
+# Rust / Anchor build output + the program keypair — NEVER commit (public repo)
+onchain/target/
+onchain/.anchor/
+onchain/node_modules/
+test-ledger/
+
+# local keypairs / wallets — NEVER commit
+**/*-keypair.json
+**/wallet.json
+*.pem
+id.json

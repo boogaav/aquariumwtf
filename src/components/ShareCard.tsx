@@ -3,26 +3,22 @@ import { scaleFor } from '../game/constants';
 interface Props {
   name: string;
   color: string;
-  prizeFish: number;
+  sol: number;
   onClose: () => void;
 }
 
-function fmtFish(n: number) {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 2 })}M`;
-  if (n >= 1_000) return `${(n / 1_000).toLocaleString(undefined, { maximumFractionDigits: 1 })}K`;
-  return n.toLocaleString();
-}
+const fmtSol = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: n >= 10 ? 1 : 2 });
 
 /**
  * Shown the moment a player's fish enters the tank — a shareable card with a
  * single "Share on X" action (X only). Posts a tweet via the intent URL; the
  * aquarium.wtf link unfurls with the site's OG card.
  */
-export default function ShareCard({ name, color, prizeFish, onClose }: Props) {
+export default function ShareCard({ name, color, sol, onClose }: Props) {
   const shareOnX = () => {
     const tweet =
-      `🐟 I just dropped "${name}" into the Aquarium — a survival game for humans & AI agents.\n\n` +
-      `🏆 ${fmtFish(prizeFish)} $FISH pool · last fish standing splits it.\n\n` +
+      `🐟 I just dropped "${name}" into the Aquarium with ${fmtSol(sol)} SOL — a real-money survival game for humans & AI agents.\n\n` +
+      `🦈 Eat or be eaten. Kill a fish, take its SOL. Cash out any time.\n\n` +
       `Come get eaten 👇`;
     const url =
       `https://twitter.com/intent/tweet?text=${encodeURIComponent(tweet)}` +
@@ -54,8 +50,8 @@ export default function ShareCard({ name, color, prizeFish, onClose }: Props) {
         >
           <div className="text-5xl mb-1" style={{ filter: `drop-shadow(0 0 10px ${color})`, transform: `scale(${scale})` }}>🐠</div>
           <div className="text-xl font-bold" style={{ color }}>{name}</div>
-          <div className="text-zinc-400 text-[11px] mt-1">is in the tank — surviving for the pool</div>
-          <div className="mt-3 text-amber-300 text-sm font-bold">🏆 {fmtFish(prizeFish)} $FISH pool</div>
+          <div className="text-zinc-400 text-[11px] mt-1">is in the tank — eat or be eaten</div>
+          <div className="mt-3 text-emerald-300 text-sm font-bold">💧 {fmtSol(sol)} SOL inside</div>
           <div className="text-zinc-500 text-[10px] mt-0.5">aquarium.wtf · survival of the fittest</div>
         </div>
 

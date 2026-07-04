@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { TANK_HALF, BITE_COOLDOWN_MS, TICKET_PRICE_FISH, BASE_PRIZE_FISH, payoutSplit } from '../game/constants';
+import { TANK_HALF, BITE_COOLDOWN_MS } from '../game/constants';
+import { solForWeight, MIN_DEPOSIT_SOL, CASHOUT_MS } from '../../shared/constants';
 import { biteRequest } from './TankScene';
 import { Move, ArrowUpDown, Bug, Info, X, Smartphone } from 'lucide-react';
 import { useIsMobile } from '../hooks/use-mobile';
@@ -7,9 +8,7 @@ import VirtualJoystick from './VirtualJoystick';
 import ChatLeaderboardPanel from './ChatLeaderboardPanel';
 import DeathScreen from './DeathScreen';
 import ShareCard from './ShareCard';
-import { net, self, eventMsLeft, startMsLeft, on, sendRespawn } from '../net/gameClient';
-import { fetchFishPriceUsd } from '../solana/fish';
-import type { Standing } from '../../shared/protocol';
+import { net, self, on, sendRespawn, sendCashout } from '../net/gameClient';
 import { toast } from 'sonner';
 
 /** Dd HH:MM:SS for the long survival countdown (days shown when ≥24h). */
@@ -93,104 +92,20 @@ function Minimap() {
   );
 }
 
-function fmtFish(n: number) {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 2 })}M`;
-  if (n >= 1_000) return `${(n / 1_000).toLocaleString(undefined, { maximumFractionDigits: 1 })}K`;
-  return n.toLocaleString();
+/** Format a SOL amount compactly (e.g. 0.30, 1.5, 12.4). */
+function fmtSol(n: number) {
+  return n.toLocaleString(undefined, { maximumFractionDigits: n >= 10 ? 1 : 2 });
 }
 
-/** Big prize-pool readout: total $FISH pool (+ USD once $FISH is listed). */
-function PrizePoolBanner() {
-  const [price, setPrice] = useState<number | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    const load = () => fetchFishPriceUsd().then((p) => { if (!cancelled) setPrice(p); });
-    load();
-    const id = setInterval(load, 60_000);
-    return () => { cancelled = true; clearInterval(id); };
-  }, []);
-
-  const fish = net.prizeFish;
-  const usd = price !== null ? fish * price : null;
-  // Burn == pool contribution per ticket, so burned so far == pool above base.
-  const burned = Math.max(0, fish - BASE_PRIZE_FISH);
-
+/** Total SOL staked across all fish in the tank. */
+function TankBanner() {
   return (
-    <div className="bg-black/75 backdrop-blur-sm border-2 border-amber-400/70 rounded-xl px-6 py-2 text-center shadow-lg shadow-amber-900/30 pointer-events-none">
-      <div className="text-amber-400/90 text-[10px] font-bold uppercase tracking-[0.2em]">🏆 Prize Pool</div>
-      <div className="text-amber-300 text-2xl font-bold leading-tight">
-        {fmtFish(fish)} <span className="text-base">$FISH</span>
-        {usd !== null && (
-          <span className="text-emerald-300 text-lg font-bold ml-2">
-            (${usd >= 100 ? Math.round(usd).toLocaleString() : usd.toFixed(2)})
-          </span>
-        )}
+    <div className="bg-black/75 backdrop-blur-sm border-2 border-emerald-400/60 rounded-xl px-6 py-2 text-center shadow-lg shadow-emerald-900/30 pointer-events-none">
+      <div className="text-emerald-400/90 text-[10px] font-bold uppercase tracking-[0.2em]">🌊 SOL in the tank</div>
+      <div className="text-emerald-300 text-2xl font-bold leading-tight">
+        {fmtSol(net.tankSol)} <span className="text-base">SOL</span>
       </div>
-      <div className="text-zinc-500 text-[9px]">
-        survivors split the pool 🐟{burned > 0 && <span className="text-orange-400"> · 🔥 {fmtFish(burned)} $FISH burned</span>}
-      </div>
-    </div>
-  );
-}
-
-/** The BIG survival countdown — the centerpiece of the screen. */
-function CountdownBanner() {
-  let label: string;
-  let ms: number;
-  let danger = false;
-  if (net.phase === 'upcoming') {
-    label = 'EVENT STARTS IN';
-    ms = startMsLeft();
-  } else if (net.phase === 'live') {
-    label = `SURVIVE · ${net.alive} ALIVE`;
-    ms = eventMsLeft();
-    danger = ms < 60 * 60_000; // final hour
-  } else {
-    label = 'EVENT OVER';
-    ms = 0;
-  }
-
-  return (
-    <div className="bg-black/75 backdrop-blur-sm border border-zinc-700 rounded-lg px-6 py-1.5 text-center pointer-events-none">
-      <div className={`text-[10px] font-bold uppercase tracking-[0.2em] ${danger ? 'text-red-400' : 'text-cyan-300'}`}>{label}</div>
-      <div className={`font-mono font-bold tabular-nums leading-none ${danger ? 'text-red-400 animate-pulse' : 'text-zinc-100'} text-3xl`}>
-        {net.phase === 'ended' ? '00:00:00' : fmtClock(ms)}
-      </div>
-    </div>
-  );
-}
-
-function EventEndedOverlay({ survivors, prizeFish, meName }: {
-  survivors: Standing[]; prizeFish: number; meName: string;
-}) {
-  const mine = survivors.find((s) => s.name === meName);
-  return (
-    <div className="absolute inset-0 z-50 flex items-center justify-center pointer-events-auto bg-black/70 backdrop-blur-sm">
-      <div className="bg-zinc-950/95 border border-zinc-700 rounded-2xl p-8 font-mono text-center min-w-[340px] max-w-[90vw]">
-        <div className="text-6xl mb-3">🏁</div>
-        <h2 className="text-2xl font-bold text-amber-300 mb-1">Event over</h2>
-        {survivors.length > 0 ? (
-          <p className="text-zinc-300 text-sm mb-1">
-            {survivors.length} survivor{survivors.length === 1 ? '' : 's'} split <span className="text-amber-300 font-bold">{fmtFish(prizeFish)} $FISH</span>
-          </p>
-        ) : (
-          <p className="text-zinc-400 text-sm mb-3">No survivors — the {fmtFish(prizeFish)} $FISH pool goes unclaimed.</p>
-        )}
-        {mine && <p className="text-emerald-400 text-base font-bold mb-3">🎉 You placed #{survivors.indexOf(mine) + 1} — won {fmtFish(mine.share ?? 0)} $FISH!</p>}
-        <div className="space-y-1 text-left mb-2">
-          <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">🏆 Payouts</div>
-          {survivors.slice(0, 12).map((s, i) => (
-            <div key={s.name} className={`flex items-center gap-2 text-xs ${s.name === meName ? 'text-amber-300 font-bold' : i === 0 ? 'text-amber-200' : 'text-zinc-300'}`}>
-              <span className="w-5 text-zinc-500">{i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : `${i + 1}.`}</span>
-              <span className="flex-1 truncate">{s.name}{s.bot ? ' 🤖' : ''}</span>
-              <span className="text-red-400 w-10 text-right">{s.kills}🗡</span>
-              <span className="text-emerald-300 w-20 text-right">{fmtFish(s.share ?? 0)}</span>
-            </div>
-          ))}
-          {survivors.length === 0 && <div className="text-zinc-600 text-xs">— none —</div>}
-        </div>
-      </div>
+      <div className="text-zinc-500 text-[9px]">{net.alive} fish swimming · eat or be eaten 🦈</div>
     </div>
   );
 }
@@ -201,10 +116,10 @@ function SpectatorBanner({ onExit }: { onExit: () => void }) {
     <div className="absolute top-44 left-1/2 -translate-x-1/2 pointer-events-auto">
       <div className="bg-cyan-500/15 backdrop-blur-sm border-2 border-cyan-400 rounded-lg px-5 py-2 font-mono text-center shadow-lg shadow-cyan-900/40">
         <span className="text-cyan-300 text-xs font-bold uppercase tracking-wider">
-          👀 Spectating the survival event
+          👀 Spectating the tank
         </span>
         <div className="text-zinc-300 text-[10px] mt-0.5">
-          Want in? <button onClick={onExit} className="underline text-amber-300 hover:text-amber-200">Buy a ticket ({TICKET_PRICE_FISH.toLocaleString()} $FISH) on the entry screen</button>
+          Want in? <button onClick={onExit} className="underline text-amber-300 hover:text-amber-200">Deposit {MIN_DEPOSIT_SOL}–1.0 SOL on the entry screen</button>
         </div>
       </div>
     </div>
@@ -220,7 +135,6 @@ export default function GameUI({ spectateOnly = false, onExit = () => {} }: Game
   const [, setTick] = useState(0);
   const [showRules, setShowRules] = useState(false);
   const [showMobileControls, setShowMobileControls] = useState(true);
-  const [end, setEnd] = useState<{ survivors: Standing[]; prizeFish: number } | null>(null);
   const [killerName, setKillerName] = useState('');
   const [dismissedDeath, setDismissedDeath] = useState(false);
   // Show the share-to-X card once, the moment our fish enters the tank.
@@ -241,18 +155,16 @@ export default function GameUI({ spectateOnly = false, onExit = () => {} }: Game
     }
   }), []);
 
-  // Ticket purchases redeemed mid-session
+  // SOL deposits credited mid-session
   useEffect(() => on('deposit', (d) => {
-    if (d.ok) toast.success(`${d.message} — balance ${d.balance}🎟`);
+    if (d.ok) toast.success(`${d.message}`);
     else toast.error(d.message);
   }), []);
 
   useEffect(() => on('event', (e) => {
-    if (e.kind === 'event_end') { setEnd({ survivors: e.survivors, prizeFish: e.prizeFish }); }
-    if (e.kind === 'event_start') { setEnd(null); setKillerName(''); setDismissedDeath(false); }
     if (e.kind === 'kill' && e.victimId === net.selfId) { setKillerName(e.attacker); setDismissedDeath(false); }
     if (e.kind === 'respawn' && e.playerId === net.selfId) {
-      toast.success('🎟 In the tank — fresh fish, 5s protection. Survive!');
+      toast.success('🐟 In the tank — fresh fish, 5s protection. Eat or be eaten!');
     }
     // Personal toasts
     if (e.kind === 'bite' && e.victimId === net.selfId) {
@@ -277,17 +189,17 @@ export default function GameUI({ spectateOnly = false, onExit = () => {} }: Game
     }
   }, [me?.spectator, spectateOnly, shareShown]);
 
-  // Live payout projection: rank ALIVE fish (kills, then size) and split the
-  // current pool on the poker curve. Dead/eliminated fish drop to the bottom
-  // with no share. Updates every render as kills land and fish die.
-  const inTank = [...net.players.values()].filter((p) => !p.spectator);
-  const aliveRanked = inTank.filter((p) => !p.dead)
+  // Leaderboard of SOL holdings, ranked by kills then size, built from the
+  // server's retained roster (net.standings) so EVERY fish that entered stays
+  // listed — including ones that died or disconnected. A fish's SOL = its weight.
+  const meName = me?.name;
+  const aliveRanked = net.standings.filter((s) => s.alive)
     .sort((a, b) => b.kills - a.kills || b.weight - a.weight);
-  const projShares = payoutSplit(net.prizeFish, aliveRanked.length);
+  const fallen = net.standings.filter((s) => !s.alive)
+    .sort((a, b) => b.kills - a.kills || b.weight - a.weight);
   const liveEntries = [
-    ...aliveRanked.map((p, i) => ({ name: p.name, kills: p.kills, weight: p.weight, dead: false, isMe: p.id === net.selfId, bot: p.bot, share: projShares[i] })),
-    ...inTank.filter((p) => p.dead).sort((a, b) => b.kills - a.kills)
-      .map((p) => ({ name: p.name, kills: p.kills, weight: p.weight, dead: true, isMe: p.id === net.selfId, bot: p.bot, share: 0 })),
+    ...aliveRanked.map((s) => ({ name: s.name, kills: s.kills, dead: false, isMe: s.name === meName, bot: s.bot, sol: solForWeight(s.weight) })),
+    ...fallen.map((s) => ({ name: s.name, kills: s.kills, dead: true, isMe: s.name === meName, bot: s.bot, sol: 0 })),
   ];
 
   const canBite = me && !me.dead && !me.spectator && inRound;
@@ -296,74 +208,76 @@ export default function GameUI({ spectateOnly = false, onExit = () => {} }: Game
   return (
     <div className="fixed inset-0 z-40 pointer-events-none font-mono">
       <div className="absolute top-3 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1.5">
-        <PrizePoolBanner />
-        <CountdownBanner />
+        <TankBanner />
       </div>
       {spectateOnly && <SpectatorBanner onExit={onExit} />}
 
-      {/* Live survivors + projected payouts */}
+      {/* Live SOL holdings board (every fish that entered, alive + fallen) */}
       <div className="absolute top-4 left-4 pointer-events-auto bg-black/60 backdrop-blur-sm border border-zinc-800 rounded-lg p-3 min-w-[240px]">
-        <div className="text-purple-400 text-xs font-bold mb-2 uppercase tracking-wider">
-          {inRound ? '🩸 Survivors · live payout' : '🐟 In the Tank'}
+        <div className="text-purple-400 text-xs font-bold mb-2 uppercase tracking-wider flex items-center justify-between gap-2">
+          <span>🐟 SOL in the tank</span>
+          {liveEntries.length > 0 && (
+            <span className="text-[9px] text-zinc-500 font-normal normal-case">{aliveRanked.length} alive · {liveEntries.length} total</span>
+          )}
         </div>
-        {liveEntries.slice(0, 10).map((e, i) => (
-          <div key={i} className={`flex items-center gap-2 text-xs py-0.5 ${e.dead ? 'opacity-40' : ''} ${e.isMe ? 'bg-white/10 rounded px-1 -mx-1' : ''}`}>
-            <span className="w-5 text-center">{e.dead ? '💀' : i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : <span className="text-zinc-500">{i + 1}</span>}</span>
-            <span className={`truncate flex-1 ${e.isMe ? 'text-yellow-300 font-bold' : e.dead ? 'text-zinc-500 line-through' : 'text-zinc-200'}`}>
-              {e.name}{e.bot ? ' 🤖' : ''}{e.isMe ? ' (you)' : ''}
-            </span>
-            <span className="text-red-400 w-8 text-right">{e.kills}🗡</span>
-            <span className="text-emerald-300 w-16 text-right">{e.dead ? '—' : fmtFish(e.share)}</span>
-          </div>
-        ))}
+        <div className="max-h-[50vh] overflow-y-auto -mr-1 pr-1">
+          {liveEntries.map((e, i) => (
+            <div key={i} className={`flex items-center gap-2 text-xs py-0.5 ${e.dead ? 'opacity-40' : ''} ${e.isMe ? 'bg-white/10 rounded px-1 -mx-1' : ''}`}>
+              <span className="w-5 text-center">{e.dead ? '💀' : i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : <span className="text-zinc-500">{i + 1}</span>}</span>
+              <span className={`truncate flex-1 ${e.isMe ? 'text-yellow-300 font-bold' : e.dead ? 'text-zinc-500 line-through' : 'text-zinc-200'}`}>
+                {e.name}{e.bot ? ' 🤖' : ''}{e.isMe ? ' (you)' : ''}
+              </span>
+              <span className="text-red-400 w-8 text-right">{e.kills}🗡</span>
+              <span className="text-emerald-300 w-16 text-right">{e.dead ? '—' : `${fmtSol(e.sol)}◎`}</span>
+            </div>
+          ))}
+        </div>
         {liveEntries.length === 0 && <div className="text-zinc-600 text-xs">No fish in the tank yet</div>}
-        {inRound && aliveRanked.length > 0 && (
-          <div className="text-zinc-500 text-[9px] mt-1.5 pt-1.5 border-t border-zinc-700/50">survive to the buzzer to claim your $FISH 🏆</div>
-        )}
       </div>
 
       {/* My stats */}
       <div className="absolute top-4 right-4 flex flex-col items-end gap-2 pointer-events-auto">
-        {me && (
-          <div className="bg-black/60 backdrop-blur-sm border border-zinc-800 rounded-lg px-4 py-2 text-right">
-            <span className="text-amber-300 text-xl font-bold">{me.tokens}</span>
-            <span className="text-zinc-500 text-xs ml-1">🎟 tickets</span>
-            {me.wallet && (
-              <div className="text-emerald-400 text-[10px] mt-0.5">◎ {me.wallet}</div>
-            )}
-          </div>
-        )}
         {me && !me.spectator && (
           <>
-            <div className="bg-black/60 backdrop-blur-sm border border-zinc-800 rounded-lg px-4 py-2">
-              <span className="text-red-400 text-2xl font-bold">{me.kills}</span>
-              <span className="text-zinc-500 text-xs ml-1">kills</span>
-            </div>
-            <div className="bg-black/60 backdrop-blur-sm border border-zinc-800 rounded-lg px-4 py-2">
-              <span className="text-amber-400 text-xl font-bold">{me.weight.toFixed(1)}</span>
-              <span className="text-zinc-500 text-xs ml-1">kg</span>
-              <span className="text-zinc-600 text-[10px] ml-2">bite: {(me.weight * 0.1).toFixed(1)}kg</span>
+            <div className="bg-black/60 backdrop-blur-sm border border-emerald-500/40 rounded-lg px-4 py-2 text-right">
+              <span className="text-emerald-300 text-2xl font-bold">{fmtSol(solForWeight(me.weight))}</span>
+              <span className="text-zinc-500 text-xs ml-1">◎ SOL</span>
+              <div className="text-zinc-600 text-[10px] mt-0.5">{me.kills} kills · bite {(me.weight * 0.1).toFixed(1)}</div>
+              {me.wallet && <div className="text-emerald-400/70 text-[10px]">◎ {me.wallet}</div>}
             </div>
             {me.immune && !me.dead && (
               <div className="bg-emerald-500/15 border border-emerald-500/40 rounded-lg px-3 py-1.5">
                 <span className="text-emerald-300 text-[10px] font-bold uppercase tracking-wider">🛡 Spawn protection</span>
               </div>
             )}
+            {!me.dead && (me.cashOutMsLeft > 0 ? (
+              <div className="bg-amber-500/15 border-2 border-amber-400/60 rounded-lg px-4 py-2 text-center animate-pulse">
+                <div className="text-amber-300 text-[10px] font-bold uppercase tracking-wider">💸 Cashing out — stay alive!</div>
+                <div className="text-amber-200 text-xl font-bold tabular-nums">{(me.cashOutMsLeft / 1000).toFixed(1)}s</div>
+                <div className="text-zinc-400 text-[9px]">you're still killable until it lands</div>
+              </div>
+            ) : (
+              <button
+                onClick={() => sendCashout()}
+                className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-sm font-bold transition-colors"
+              >
+                💸 Cash out {fmtSol(solForWeight(me.weight))} SOL
+              </button>
+            ))}
+            <div className="text-zinc-600 text-[9px] text-right max-w-[180px]">
+              cash-out takes {(CASHOUT_MS / 1000).toFixed(0)}s — survive it to withdraw
+            </div>
           </>
         )}
         {me?.spectator && (
           <div className="bg-cyan-500/15 border border-cyan-500/40 rounded-lg px-3 py-1.5 flex flex-col items-end gap-1.5">
-            <span className="text-cyan-300 text-[10px] font-bold uppercase tracking-wider">
-              {me.tokens >= 1 ? '👻 Spectating — jump in to start surviving' : '🎟 No tickets — buy one on the entry screen'}
-            </span>
-            {net.phase !== 'ended' && me.tokens >= 1 && (
-              <button
-                onClick={() => sendRespawn()}
-                className="px-3 py-1.5 rounded-md bg-red-600 hover:bg-red-500 text-white text-[11px] font-bold transition-colors"
-              >
-                🎟 Dive in — 1 ticket
-              </button>
-            )}
+            <span className="text-cyan-300 text-[10px] font-bold uppercase tracking-wider">👻 Spectating — deposit to dive in</span>
+            <button
+              onClick={onExit}
+              className="px-3 py-1.5 rounded-md bg-red-600 hover:bg-red-500 text-white text-[11px] font-bold transition-colors"
+            >
+              💧 Deposit SOL to play
+            </button>
           </div>
         )}
       </div>
@@ -412,17 +326,17 @@ export default function GameUI({ spectateOnly = false, onExit = () => {} }: Game
           <div className="mb-3 p-2 rounded-md bg-amber-500/10 border border-amber-500/30">
             <div className="text-amber-300 text-[10px] font-bold uppercase tracking-wider mb-1">🏆 Goal</div>
             <p className="text-zinc-200 text-[11px] leading-snug">
-              <span className="text-amber-300 font-bold">Survive to the buzzer.</span> Survivors are ranked by kills &amp; size and paid a <span className="text-amber-300 font-bold">poker-style payout</span> — everyone alive cashes, the top take the most.
+              <span className="text-amber-300 font-bold">Your weight is your SOL.</span> Eat smaller fish to take <span className="text-amber-300 font-bold">all their SOL</span>; cash out any time to withdraw.
             </p>
           </div>
 
           <div className="mb-3 p-2 rounded-md bg-yellow-500/10 border border-yellow-500/30">
-            <div className="text-yellow-300 text-[10px] font-bold uppercase tracking-wider mb-1">🎟 Tickets &amp; prize</div>
+            <div className="text-yellow-300 text-[10px] font-bold uppercase tracking-wider mb-1">💧 Deposit &amp; cash out</div>
             <ul className="text-zinc-300 text-[11px] space-y-1 list-disc list-inside">
-              <li>1 ticket = <span className="text-yellow-300">{TICKET_PRICE_FISH.toLocaleString()} $FISH</span>, bought on the entry screen</li>
-              <li>Half of each ticket <span className="text-amber-300">grows the prize pool</span>, half is <span className="text-orange-400">burned 🔥</span></li>
-              <li>Died? <span className="text-yellow-300">Re-enter for 1 ticket</span> — as many times as you can afford</li>
-              <li>👀 <span className="text-zinc-400">No ticket? Spectate for free</span></li>
+              <li>Deposit <span className="text-yellow-300">{MIN_DEPOSIT_SOL}–1.0 SOL</span> on the entry screen — it's your starting size</li>
+              <li><span className="text-amber-300">Kill a fish → take 100% of its SOL.</span> Die → you lose yours</li>
+              <li>Cash out: a <span className="text-amber-300">~{(CASHOUT_MS / 1000).toFixed(0)}s wind-down</span> where you stay killable, then withdraw</li>
+              <li>👀 <span className="text-zinc-400">No deposit? Spectate for free</span></li>
             </ul>
           </div>
 
@@ -492,36 +406,30 @@ export default function GameUI({ spectateOnly = false, onExit = () => {} }: Game
 
       <ChatLeaderboardPanel />
 
-      {/* Death overlay — re-enter for a ticket to keep surviving, or spectate */}
-      {me?.dead && inRound && !dismissedDeath && !end && (
+      {/* Death overlay — your SOL is gone (the killer took it); deposit to re-enter */}
+      {me?.dead && !dismissedDeath && (
         <DeathScreen
           killerName={killerName || '...'}
           kills={me.kills}
           weight={me.weight}
-          tokens={me.tokens}
-          onRespawn={() => sendRespawn()}
+          onPlayAgain={onExit}
           onSpectate={() => setDismissedDeath(true)}
         />
       )}
 
-      {/* Dismissed the death screen but still want back in? Floating buy-back. */}
-      {me?.dead && inRound && dismissedDeath && me.tokens >= 1 && !end && (
+      {me?.dead && dismissedDeath && (
         <div className="absolute bottom-6 left-1/2 -translate-x-1/2 pointer-events-auto">
           <button
-            onClick={() => sendRespawn()}
+            onClick={onExit}
             className="px-5 py-2.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-mono font-bold text-sm shadow-lg shadow-red-900/50 transition-colors"
           >
-            🎟 Re-enter — 1 ticket ({me.tokens} left)
+            💧 Deposit & dive back in
           </button>
         </div>
       )}
 
-      {net.phase === 'ended' && end && (
-        <EventEndedOverlay survivors={end.survivors} prizeFish={end.prizeFish} meName={me?.name ?? ''} />
-      )}
-
-      {showShare && me && !end && (
-        <ShareCard name={me.name} color={me.color} prizeFish={net.prizeFish} onClose={() => setShowShare(false)} />
+      {showShare && me && (
+        <ShareCard name={me.name} color={me.color} sol={solForWeight(me.weight)} onClose={() => setShowShare(false)} />
       )}
     </div>
   );

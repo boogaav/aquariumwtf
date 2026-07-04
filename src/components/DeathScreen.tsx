@@ -2,17 +2,15 @@ interface Props {
   killerName: string;
   kills: number;
   weight: number;
-  tokens: number;
-  onRespawn: () => void;
+  onPlayAgain: () => void;
   onSpectate: () => void;
 }
 
 /**
- * Shown when you die during the event. Re-enter for 1 ticket to keep
- * surviving (as many times as your balance allows) or sit out as a spectator.
+ * Shown when you die. Your SOL was taken by whoever ate you — to play again you
+ * make a fresh deposit on the entry screen, or sit out as a spectator.
  */
-export default function DeathScreen({ killerName, kills, weight, tokens, onRespawn, onSpectate }: Props) {
-  const canRespawn = tokens >= 1;
+export default function DeathScreen({ killerName, kills, weight, onPlayAgain, onSpectate }: Props) {
   return (
     <div className="fixed inset-0 z-50 flex flex-col items-center justify-center pointer-events-auto"
       style={{ background: 'radial-gradient(ellipse at center, rgba(59,10,10,0.92) 0%, rgba(26,5,5,0.92) 100%)' }}>
@@ -20,26 +18,22 @@ export default function DeathScreen({ killerName, kills, weight, tokens, onRespa
       <h1 className="text-4xl font-mono font-bold text-red-400 mb-2">You were eaten</h1>
       {killerName && (
         <p className="text-zinc-400 font-mono text-lg mb-1">
-          by <span className="text-red-300 font-bold">{killerName}</span>
+          by <span className="text-red-300 font-bold">{killerName}</span> — they took your SOL
         </p>
       )}
       <p className="text-zinc-500 font-mono text-sm mb-1">
         Kills: <span className="text-zinc-300 font-bold">{kills}</span>
       </p>
-      <p className="text-zinc-500 font-mono text-sm mb-1">
-        Final weight: <span className="text-amber-400 font-bold">{weight.toFixed(1)}kg</span>
-      </p>
-      <p className="text-red-300 font-mono text-sm mb-4">
-        You're out of the prize split — re-enter to get back in the hunt.
+      <p className="text-zinc-500 font-mono text-sm mb-4">
+        Final size: <span className="text-amber-400 font-bold">{weight.toFixed(1)}</span>
       </p>
 
       <div className="flex gap-4 mt-2">
         <button
-          onClick={onRespawn}
-          disabled={!canRespawn}
-          className="px-8 py-3 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-40 disabled:cursor-not-allowed border border-red-500 text-white font-mono font-bold text-lg transition-colors"
+          onClick={onPlayAgain}
+          className="px-8 py-3 rounded-lg bg-red-600 hover:bg-red-500 border border-red-500 text-white font-mono font-bold text-lg transition-colors"
         >
-          🎟 Re-enter — 1 ticket
+          💧 Deposit &amp; play again
         </button>
         <button
           onClick={onSpectate}
@@ -49,9 +43,7 @@ export default function DeathScreen({ killerName, kills, weight, tokens, onRespa
         </button>
       </div>
       <p className="font-mono text-xs mt-3 text-zinc-500">
-        {canRespawn
-          ? `${tokens} ticket${tokens === 1 ? '' : 's'} left — every re-entry also grows the prize pool`
-          : 'Out of tickets — buy more on the entry screen to rejoin'}
+        A fresh deposit spawns a new fish — cash out next time before you get eaten.
       </p>
     </div>
   );
